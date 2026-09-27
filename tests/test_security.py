@@ -123,3 +123,50 @@ def test_allow_send_false_blocks_mailto_unsubscribe():
     )
     with pytest.raises(PermissionError, match="sending is disabled"):
         client.unsubscribe(message_id="1")
+
+
+def test_denied_tools_refuse_even_dry_run():
+    from proton_mail_mcp.security import MAIL_POLICIES
+
+    class Client:
+        def permanently_delete_message(self, **kwargs):
+            return {"ok": True}
+
+    client = GuardedClient(
+        Client(),
+        OperationGuard(Settings(denied_tools=("permanently_delete_message",)), enforce_auth=False),
+        MAIL_POLICIES,
+    )
+    with pytest.raises(PermissionError, match="PROTON_MCP_DENIED_TOOLS"):
+        client.permanently_delete_message(message_id="1", dry_run=True)
+
+
+def test_denied_tools_rejects_unknown_names():
+    with pytest.raises(ValueError, match="unknown tool names: not_a_tool"):
+        OperationGuard(Settings(denied_tools=("send_mail", "not_a_tool")), enforce_auth=False)
+
+
+def test_operation_is_refused_only_when_every_tool_running_it_is_denied():
+    from proton_mail_mcp.security import denied_operations
+
+    assert "reply_mail" not in denied_operations(("reply_all",))
+    assert "reply_mail" in denied_operations(("reply_all", "reply_mail"))
+    assert "empty_folder" not in denied_operations(("empty_trash",))
+    assert "empty_folder" in denied_operations(("empty_trash", "empty_spam"))
+    assert denied_operations(("simplelogin_toggle_alias",)) == frozenset({"toggle_alias"})
+
+
+def test_mail_and_simplelogin_operation_names_do_not_collide():
+    # One guard serves both clients, so a denied operation name must identify a single operation.
+    from proton_mail_mcp.security import MAIL_POLICIES, SIMPLELOGIN_POLICIES
+
+    assert not set(MAIL_POLICIES) & set(SIMPLELOGIN_POLICIES)
+
+
+def test_tool_block_reason_names_the_tool_and_setting():
+    guard = OperationGuard(Settings(allow_send=False, allowed_actions=("read", "write")), enforce_auth=False)
+
+    assert "reply_all" in guard.tool_block_reason("reply_all")
+    assert "PROTON_MCP_ALLOW_SEND" in guard.tool_block_reason("reply_all")
+    assert "PROTON_MCP_ALLOWED_ACTIONS" in guard.tool_block_reason("empty_trash")
+    assert guard.tool_block_reason("move_message") is None

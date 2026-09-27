@@ -10,7 +10,14 @@ from .auth import OIDCTokenVerifier
 from .config import Settings, load_settings
 from .imap_client import BridgeMailClient
 from .redaction import redact_text
-from .security import MAIL_POLICIES, SIMPLELOGIN_POLICIES, GuardedClient, OperationGuard
+from .security import (
+    MAIL_POLICIES,
+    SIMPLELOGIN_POLICIES,
+    GuardedClient,
+    OperationBlocked,
+    OperationGuard,
+    all_tool_names,
+)
 from .simplelogin_client import SimpleLoginClient
 from .watch import CursorStore, default_state_path
 
@@ -859,9 +866,32 @@ def build_server(
             "oauth_configured": bool(settings.oauth_issuer_url),
         }
 
+    _hide_blocked_tools(mcp, guard)
     _apply_tool_annotations(mcp)
     _run_tools_in_worker_threads(mcp, deadline=settings.operation_deadline)
     return mcp
+
+
+def _hide_blocked_tools(mcp, guard: OperationGuard) -> None:
+    """Unregister tools the configured policy always refuses, and remember why.
+
+    Hidden tools do not appear in list_tools; a client that calls one anyway gets a clear refusal
+    naming the setting responsible (see ConnectorMCP.call_tool). The operation guard still refuses
+    the underlying operation on every call path, so hiding is a convenience, not the enforcement.
+    """
+    tools = mcp._tool_manager._tools
+    unknown = sorted(set(tools) - all_tool_names())
+    if unknown:  # pragma: no cover - guarded by test_every_tool_has_a_policy_mapping
+        raise RuntimeError(f"Tools missing from the security tool map: {', '.join(unknown)}")
+    blocked = {}
+    for name in list(tools):
+        reason = guard.tool_block_reason(name)
+        if reason:
+            del tools[name]
+            blocked[name] = reason
+    mcp._connector_blocked_tools = blocked
+    if blocked:
+        tool_logger.info("Hiding %d tool(s) blocked by policy: %s", len(blocked), ", ".join(sorted(blocked)))
 
 
 # Tools that only read state, that permanently destroy data, and that reach an external service.
@@ -1071,8 +1101,14 @@ def _connector_server_class(FastMCP):
     """FastMCP subclass that logs every failed tool call."""
 
     class ConnectorMCP(FastMCP):
+        # Tool name -> reason, for tools _hide_blocked_tools unregistered.
+        _connector_blocked_tools: dict[str, str] = {}
+
         async def call_tool(self, name, arguments):
             try:
+                reason = self._connector_blocked_tools.get(name)
+                if reason:
+                    raise OperationBlocked(f"{reason}; this tool is not available on this server")
                 return await super().call_tool(name, arguments)
             except Exception as exc:
                 _log_tool_failure(name, exc)

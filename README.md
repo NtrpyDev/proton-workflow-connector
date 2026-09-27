@@ -172,6 +172,7 @@ This connector processes private mail. Its defaults and boundaries are intention
 - **Preview before mutating.** Sends, forwards, replies, bulk actions, permanent delete, and empty-folder operations support `dry_run=true` previews.
 - **Treat mail as untrusted.** Read/search results mark email content as `content_trust: "untrusted"`, and outbound HTML is sanitized unless `trusted_html=true`.
 - **Bound bulk operations.** Bulk tools require explicit numeric UIDs and default to a maximum of 50 messages per call.
+- **Scope each instance.** `PROTON_MCP_READ_ONLY`, `PROTON_MCP_ALLOW_SEND=false`, `PROTON_MCP_ALLOWED_ACTIONS`, and `PROTON_MCP_DENIED_TOOLS` limit what a connector instance can do; tools they always refuse are hidden from `list_tools` and refused if called.
 - **Restrict senders.** Mail can only be sent from `PROTON_BRIDGE_EMAIL` or an address in `PROTON_BRIDGE_SENDER_ADDRESSES`.
 - **Protect remote access.** Non-local HTTP deployments require deliberate Host/Origin policy; internet deployments require HTTPS and an external OAuth/OIDC provider.
 - **Limit exposed data.** Optional audit records exclude addresses, message bodies, attachments, credentials, and tokens.

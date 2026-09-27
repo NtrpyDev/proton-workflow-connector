@@ -103,24 +103,153 @@ SIMPLELOGIN_POLICIES = {
 SEND_METHODS = frozenset({"send_mail", "reply_mail", "forward_mail", "send_draft", "unsubscribe"})
 
 
+# Every MCP tool the server registers, mapped to the guarded operation it runs: the client method
+# the OperationGuard sees, or a server-side pseudo-operation (``ack_mailbox``). Tool-level policy
+# (hiding blocked tools, PROTON_MCP_DENIED_TOOLS) and call-time enforcement share this mapping, so a
+# tool is hidden exactly when every call to it would be refused.
+MAIL_TOOL_OPERATIONS = {
+    "list_folders": "list_folders",
+    "folder_status": "folder_status",
+    "create_folder": "create_folder",
+    "rename_folder": "rename_folder",
+    "delete_folder": "delete_folder",
+    "subscribe_folder": "subscribe_folder",
+    "unsubscribe_folder": "unsubscribe_folder",
+    "search_mail": "search_mail",
+    "search_all_mail": "search_all_mail",
+    "poll_mailbox": "poll_folder",
+    "ack_mailbox": "ack_mailbox",
+    "read_mail": "read_mail",
+    "read_thread": "read_thread",
+    "get_headers": "get_headers",
+    "inspect_attachments": "inspect_attachments",
+    "download_attachment": "download_attachment",
+    "send_mail": "send_mail",
+    "reply_mail": "reply_mail",
+    "reply_all": "reply_mail",
+    "forward_mail": "forward_mail",
+    "draft_reply": "draft_reply",
+    "draft_forward": "draft_forward",
+    "create_draft": "create_draft",
+    "update_draft": "update_draft",
+    "delete_draft": "delete_draft",
+    "send_draft": "send_draft",
+    "mark_read": "mark_read",
+    "mark_unread": "mark_unread",
+    "star_message": "star_message",
+    "unstar_message": "unstar_message",
+    "move_message": "move_message",
+    "copy_message": "copy_message",
+    "list_labels": "list_labels",
+    "apply_label": "apply_label",
+    "remove_label": "remove_label",
+    "unsubscribe": "unsubscribe",
+    "archive_message": "archive_message",
+    "trash_message": "trash_message",
+    "mark_spam": "mark_spam",
+    "mark_not_spam": "mark_not_spam",
+    "restore_message": "restore_message",
+    "permanently_delete_message": "permanently_delete_message",
+    "bulk_mark_read": "bulk_mark_read",
+    "bulk_mark_unread": "bulk_mark_unread",
+    "bulk_star": "bulk_star",
+    "bulk_unstar": "bulk_unstar",
+    "bulk_move": "bulk_move",
+    "bulk_copy": "bulk_copy",
+    "bulk_archive": "bulk_archive",
+    "bulk_trash": "bulk_trash",
+    "bulk_restore": "bulk_restore",
+    "bulk_permanently_delete": "bulk_permanently_delete",
+    "empty_trash": "empty_folder",
+    "empty_spam": "empty_folder",
+    "server_status": "status",
+}
+SIMPLELOGIN_TOOL_OPERATIONS = {
+    "poll_aliases": "poll_aliases",
+    "simplelogin_user_info": "user_info",
+    "simplelogin_stats": "stats",
+    "simplelogin_list_aliases": "list_aliases",
+    "simplelogin_get_alias": "get_alias",
+    "simplelogin_get_alias_options": "get_alias_options",
+    "simplelogin_create_random_alias": "create_random_alias",
+    "simplelogin_create_custom_alias": "create_custom_alias",
+    "simplelogin_update_alias": "update_alias",
+    "simplelogin_toggle_alias": "toggle_alias",
+    "simplelogin_delete_alias": "delete_alias",
+    "simplelogin_list_alias_contacts": "list_alias_contacts",
+    "simplelogin_create_alias_contact": "create_alias_contact",
+    "simplelogin_list_mailboxes": "list_mailboxes",
+}
+# ack_mailbox commits a poll checkpoint, so it shares poll_folder's permission boundary.
+_PSEUDO_OPERATION_POLICIES = {"ack_mailbox": MAIL_POLICIES["poll_folder"]}
+
+
+def tool_operation(tool_name: str) -> tuple[str, OperationPolicy]:
+    """Return the guarded operation name and policy behind an MCP tool."""
+    if tool_name in MAIL_TOOL_OPERATIONS:
+        operation = MAIL_TOOL_OPERATIONS[tool_name]
+        policy = _PSEUDO_OPERATION_POLICIES.get(operation) or MAIL_POLICIES[operation]
+        return operation, policy
+    operation = SIMPLELOGIN_TOOL_OPERATIONS[tool_name]
+    return operation, SIMPLELOGIN_POLICIES[operation]
+
+
+def all_tool_names() -> frozenset[str]:
+    return frozenset(MAIL_TOOL_OPERATIONS) | frozenset(SIMPLELOGIN_TOOL_OPERATIONS)
+
+
+def denied_operations(denied_tools: tuple[str, ...] | frozenset[str]) -> frozenset[str]:
+    """Operations to refuse at call time: those whose every tool is in PROTON_MCP_DENIED_TOOLS.
+
+    Denying ``reply_all`` alone hides that tool but leaves ``reply_mail`` usable, because both run
+    the same ``reply_mail`` operation; denying both refuses the operation itself.
+    """
+    unknown = sorted(set(denied_tools) - all_tool_names())
+    if unknown:
+        raise ValueError(f"PROTON_MCP_DENIED_TOOLS contains unknown tool names: {', '.join(unknown)}")
+    tools_by_operation: dict[str, set[str]] = defaultdict(set)
+    for tool_name in all_tool_names():
+        tools_by_operation[tool_operation(tool_name)[0]].add(tool_name)
+    denied = set(denied_tools)
+    return frozenset(operation for operation, tools in tools_by_operation.items() if tools <= denied)
+
+
 class OperationGuard:
     def __init__(self, settings: Settings, *, enforce_auth: bool) -> None:
         self.settings = settings
         self.enforce_auth = enforce_auth
+        self.denied_operations = denied_operations(settings.denied_tools)
         self._events: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
     def _enforce_mode(self, policy: OperationPolicy, name: str, kwargs: dict[str, Any]) -> None:
-        """Block writes/sends up front based on read-only, allow-send, and allowed-actions settings."""
+        """Block operations up front based on denied-tools, read-only, allow-send, and allowed-actions."""
+        if name in self.denied_operations:
+            # An explicit deny is absolute: not even a dry-run preview gets through.
+            raise OperationBlocked(f"{name!r} is blocked: denied by PROTON_MCP_DENIED_TOOLS")
         if kwargs.get("dry_run"):
             return  # a dry-run mutates nothing, so previews are allowed even in read-only mode
+        reason = self._mode_block_reason(policy, name)
+        if reason:
+            raise OperationBlocked(reason)
+
+    def _mode_block_reason(self, policy: OperationPolicy, name: str, *, label: str | None = None) -> str | None:
+        label = label or name
         if self.settings.read_only and policy.category in ("write", "destructive"):
-            raise OperationBlocked(f"{name!r} is blocked: server is read-only (PROTON_MCP_READ_ONLY)")
+            return f"{label!r} is blocked: server is read-only (PROTON_MCP_READ_ONLY)"
         if not self.settings.allow_send and name in SEND_METHODS:
-            raise OperationBlocked(f"{name!r} is blocked: sending is disabled (PROTON_MCP_ALLOW_SEND=false)")
+            return f"{label!r} is blocked: sending is disabled (PROTON_MCP_ALLOW_SEND=false)"
         if self.settings.allowed_actions and policy.category not in self.settings.allowed_actions:
             allowed = ", ".join(self.settings.allowed_actions)
-            raise OperationBlocked(f"{name!r} ({policy.category}) is not in PROTON_MCP_ALLOWED_ACTIONS ({allowed})")
+            return f"{label!r} ({policy.category}) is not in PROTON_MCP_ALLOWED_ACTIONS ({allowed})"
+        return None
+
+    def tool_block_reason(self, tool_name: str) -> str | None:
+        """Why the configured policy refuses every non-preview call to an MCP tool, or None if it is usable."""
+        if tool_name in self.settings.denied_tools:
+            return f"{tool_name!r} is blocked: denied by PROTON_MCP_DENIED_TOOLS"
+        operation, policy = tool_operation(tool_name)
+        return self._mode_block_reason(policy, operation, label=tool_name)
 
     def invoke(self, policy: OperationPolicy, name: str, function, args: tuple[Any, ...], kwargs: dict[str, Any]):
         try:

@@ -39,3 +39,10 @@ def test_load_settings_from_env_mapping():
 def test_invalid_security_boolean_is_rejected(name):
     with pytest.raises(ValueError, match=name):
         load_settings({name: "treu"})
+
+
+def test_denied_tools_are_parsed_from_a_comma_list():
+    settings = load_settings({"PROTON_MCP_DENIED_TOOLS": " simplelogin_toggle_alias, unsubscribe ,,"})
+
+    assert settings.denied_tools == ("simplelogin_toggle_alias", "unsubscribe")
+    assert load_settings({}).denied_tools == ()

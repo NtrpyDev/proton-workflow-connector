@@ -369,3 +369,134 @@ def test_long_tool_error_messages_are_truncated(caplog):
             asyncio.run(server.call_tool("read_mail", {"message_id": "7"}))
 
     assert len(_tool_failure_records(caplog)[0].getMessage()) < 700
+
+
+ALL_TOOLS = frozenset(
+    """
+    list_folders folder_status create_folder rename_folder delete_folder subscribe_folder unsubscribe_folder
+    search_mail search_all_mail poll_mailbox ack_mailbox poll_aliases read_mail read_thread get_headers
+    inspect_attachments download_attachment send_mail reply_mail reply_all forward_mail draft_reply draft_forward
+    create_draft update_draft delete_draft send_draft mark_read mark_unread star_message unstar_message
+    move_message copy_message list_labels apply_label remove_label unsubscribe archive_message trash_message
+    mark_spam mark_not_spam restore_message permanently_delete_message bulk_mark_read bulk_mark_unread bulk_star
+    bulk_unstar bulk_move bulk_copy bulk_archive bulk_trash bulk_restore bulk_permanently_delete empty_trash
+    empty_spam simplelogin_user_info simplelogin_stats simplelogin_list_aliases simplelogin_get_alias
+    simplelogin_create_random_alias simplelogin_get_alias_options simplelogin_create_custom_alias
+    simplelogin_update_alias simplelogin_toggle_alias simplelogin_delete_alias simplelogin_list_alias_contacts
+    simplelogin_create_alias_contact simplelogin_list_mailboxes server_status
+    """.split()
+)
+SEND_TOOLS = frozenset({"send_mail", "reply_mail", "reply_all", "forward_mail", "send_draft", "unsubscribe"})
+DESTRUCTIVE_TOOLS = frozenset(
+    {
+        "delete_folder",
+        "delete_draft",
+        "permanently_delete_message",
+        "bulk_permanently_delete",
+        "empty_trash",
+        "empty_spam",
+        "simplelogin_delete_alias",
+    }
+)
+SIMPLELOGIN_WRITE_TOOLS = frozenset(
+    {
+        "simplelogin_create_random_alias",
+        "simplelogin_create_custom_alias",
+        "simplelogin_update_alias",
+        "simplelogin_toggle_alias",
+        "simplelogin_create_alias_contact",
+    }
+)
+# Instance (a): the mail-sorter. Instance (b): interactive Claude sessions.
+SORTER_SETTINGS = {
+    "allow_send": False,
+    "allowed_actions": ("read", "write"),
+    "denied_tools": tuple(sorted(SIMPLELOGIN_WRITE_TOOLS)),
+}
+ASSISTANT_SETTINGS = {
+    "allow_send": False,
+    "allowed_actions": ("read", "write"),
+    "denied_tools": ("simplelogin_toggle_alias",),
+}
+
+
+def _listed_tools(server) -> set[str]:
+    async def names():
+        return {tool.name for tool in await server.list_tools()}
+
+    return asyncio.run(names())
+
+
+def test_every_tool_has_a_policy_mapping():
+    from proton_mail_mcp.security import all_tool_names
+
+    assert _listed_tools(build_server()) == ALL_TOOLS == all_tool_names()
+
+
+def test_default_settings_hide_nothing():
+    assert len(_listed_tools(build_server(settings=Settings()))) == 69
+
+
+def test_read_only_hides_every_write_and_destructive_tool():
+    listed = _listed_tools(build_server(settings=Settings(read_only=True)))
+
+    assert "read_mail" in listed and "poll_mailbox" in listed and "ack_mailbox" in listed
+    assert not listed & (SEND_TOOLS | DESTRUCTIVE_TOOLS | SIMPLELOGIN_WRITE_TOOLS)
+    assert "move_message" not in listed and "create_draft" not in listed
+
+
+def test_sorter_profile_exposes_only_safe_tools():
+    listed = _listed_tools(build_server(settings=Settings(**SORTER_SETTINGS)))
+
+    assert listed == ALL_TOOLS - SEND_TOOLS - DESTRUCTIVE_TOOLS - SIMPLELOGIN_WRITE_TOOLS
+    # Everything the mail-sorter calls stays available.
+    assert {"poll_mailbox", "ack_mailbox", "star_message", "bulk_mark_read", "bulk_move", "bulk_trash"} <= listed
+
+
+def test_assistant_profile_exposes_drafting_but_not_sending():
+    listed = _listed_tools(build_server(settings=Settings(**ASSISTANT_SETTINGS)))
+
+    assert listed == ALL_TOOLS - SEND_TOOLS - DESTRUCTIVE_TOOLS - {"simplelogin_toggle_alias"}
+    assert {"create_draft", "update_draft", "draft_reply", "draft_forward", "move_message", "apply_label"} <= listed
+
+
+@pytest.mark.parametrize(
+    "name, arguments, match",
+    [
+        ("send_mail", {"to": ["x@example.com"], "subject": "s", "text": "t"}, "PROTON_MCP_ALLOW_SEND"),
+        ("reply_all", {"message_id": "1", "text": "t"}, "PROTON_MCP_ALLOW_SEND"),
+        ("unsubscribe", {"message_id": "1"}, "PROTON_MCP_ALLOW_SEND"),
+        ("empty_trash", {"confirm": True}, "PROTON_MCP_ALLOWED_ACTIONS"),
+        ("permanently_delete_message", {"message_id": "1", "confirm": True}, "PROTON_MCP_ALLOWED_ACTIONS"),
+        ("simplelogin_toggle_alias", {"alias_id": 1}, "PROTON_MCP_DENIED_TOOLS"),
+    ],
+)
+def test_hidden_tools_refuse_clearly_when_called(name, arguments, match, caplog):
+    calls = []
+
+    class RecordingClient:
+        def __getattr__(self, attribute):
+            def record(*args, **kwargs):
+                calls.append(attribute)
+                return {}
+
+            return record
+
+    server = build_server(
+        settings=Settings(**ASSISTANT_SETTINGS),
+        mail_client=RecordingClient(),
+        simplelogin_client=RecordingClient(),
+    )
+
+    with caplog.at_level("WARNING", logger="proton_workflow_connector.tools"):
+        with pytest.raises(PermissionError, match=match) as excinfo:
+            asyncio.run(server.call_tool(name, arguments))
+
+    assert "not available on this server" in str(excinfo.value)
+    assert calls == []
+    assert f"tool={name}" in caplog.text
+
+
+def test_unknown_denied_tool_fails_server_startup():
+    with pytest.raises(ValueError, match="unknown tool names: send_mial"):
+        build_server(settings=Settings(denied_tools=("send_mial",)))
