@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from urllib.parse import urlparse
 
@@ -8,9 +9,15 @@ from . import __version__
 from .auth import OIDCTokenVerifier
 from .config import Settings, load_settings
 from .imap_client import BridgeMailClient
+from .redaction import redact_text
 from .security import MAIL_POLICIES, SIMPLELOGIN_POLICIES, GuardedClient, OperationGuard
 from .simplelogin_client import SimpleLoginClient
 from .watch import CursorStore, default_state_path
+
+tool_logger = logging.getLogger("proton_workflow_connector.tools")
+
+# Upper bound on how much of an exception message reaches the log.
+_MAX_LOGGED_ERROR_CHARS = 500
 
 SERVER_INSTRUCTIONS = (
     "Use this connector only with the user's locally running Proton Mail Bridge and their own SimpleLogin API key. "
@@ -1057,7 +1064,48 @@ def _new_fastmcp(
             resource_server_url=AnyHttpUrl(settings.oauth_resource_server_url),
             required_scopes=[settings.oauth_base_scope],
         )
-    return FastMCP(name, **kwargs)
+    return _connector_server_class(FastMCP)(name, **kwargs)
+
+
+def _connector_server_class(FastMCP):
+    """FastMCP subclass that logs every failed tool call."""
+
+    class ConnectorMCP(FastMCP):
+        async def call_tool(self, name, arguments):
+            try:
+                return await super().call_tool(name, arguments)
+            except Exception as exc:
+                _log_tool_failure(name, exc)
+                raise
+
+    return ConnectorMCP
+
+
+def _log_tool_failure(name: str, exc: BaseException) -> None:
+    """Log a failed tool call: tool name, exception type and a redacted, truncated message.
+
+    FastMCP wraps failures in ToolError; the underlying cause is what explains the failure.
+    Argument validation errors are reduced to field locations and error types, because their
+    text echoes the submitted arguments (message bodies, recipients) back.
+    """
+    cause = exc.__cause__ if exc.__cause__ is not None else exc
+    tool_logger.warning("Tool call failed: tool=%s error=%s: %s", name, type(cause).__name__, _safe_error(cause))
+
+
+def _safe_error(exc: BaseException) -> str:
+    errors = getattr(exc, "errors", None)
+    if type(exc).__name__ == "ValidationError" and callable(errors):
+        try:
+            return "; ".join(
+                f"{'.'.join(str(part) for part in item.get('loc', ())) or '<input>'}: {item.get('type', 'invalid')}"
+                for item in errors()
+            )
+        except Exception:
+            return "invalid arguments"
+    text = " ".join(redact_text(str(exc)).split())
+    if len(text) > _MAX_LOGGED_ERROR_CHARS:
+        text = text[:_MAX_LOGGED_ERROR_CHARS] + "..."
+    return text
 
 
 def _validate_http_security(transport: str, host: str, settings: Settings) -> bool:

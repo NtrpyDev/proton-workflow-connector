@@ -288,3 +288,84 @@ def test_fast_operations_pass_under_the_deadline():
 
     _run_tools_in_worker_threads(FakeMCP, deadline=5.0)
     assert asyncio.run(tool.fn()) == "ok"
+
+
+class FailingMailClient:
+    def read_mail(self, **kwargs):
+        raise RuntimeError("IMAP command failed: 'NO' [b'mailbox locked'] password=hunter2")
+
+    def list_folders(self):
+        return [{"name": "INBOX"}]
+
+
+def _tool_failure_records(caplog):
+    return [
+        record
+        for record in caplog.records
+        if record.name == "proton_workflow_connector.tools" and record.levelname == "WARNING"
+    ]
+
+
+def test_failed_tool_call_is_logged_with_type_and_redacted_message(caplog):
+    server = build_server(settings=Settings(), mail_client=FailingMailClient())
+
+    with caplog.at_level("WARNING", logger="proton_workflow_connector.tools"):
+        with pytest.raises(Exception, match="mailbox locked"):
+            asyncio.run(server.call_tool("read_mail", {"message_id": "7"}))
+
+    records = _tool_failure_records(caplog)
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "tool=read_mail" in message
+    assert "RuntimeError" in message
+    assert "mailbox locked" in message
+    assert "hunter2" not in message
+
+
+def test_invalid_tool_arguments_are_logged_without_echoing_them(caplog):
+    server = build_server(settings=Settings(), mail_client=FailingMailClient())
+
+    with caplog.at_level("WARNING", logger="proton_workflow_connector.tools"):
+        with pytest.raises(Exception):  # noqa: B017 - FastMCP surfaces validation failures as ToolError
+            asyncio.run(server.call_tool("read_mail", {"message_id": {"body": "private message body"}}))
+
+    records = _tool_failure_records(caplog)
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "tool=read_mail" in message
+    assert "ValidationError" in message
+    assert "message_id" in message
+    assert "private message body" not in message
+
+
+def test_unknown_tool_call_is_logged(caplog):
+    server = build_server(settings=Settings(), mail_client=FailingMailClient())
+
+    with caplog.at_level("WARNING", logger="proton_workflow_connector.tools"):
+        with pytest.raises(Exception, match="Unknown tool"):
+            asyncio.run(server.call_tool("no_such_tool", {}))
+
+    assert "tool=no_such_tool" in _tool_failure_records(caplog)[0].getMessage()
+
+
+def test_successful_tool_call_is_not_logged_as_failure(caplog):
+    server = build_server(settings=Settings(), mail_client=FailingMailClient())
+
+    with caplog.at_level("WARNING", logger="proton_workflow_connector.tools"):
+        asyncio.run(server.call_tool("list_folders", {}))
+
+    assert _tool_failure_records(caplog) == []
+
+
+def test_long_tool_error_messages_are_truncated(caplog):
+    class NoisyClient:
+        def read_mail(self, **kwargs):
+            raise RuntimeError("x" * 5000)
+
+    server = build_server(settings=Settings(), mail_client=NoisyClient())
+
+    with caplog.at_level("WARNING", logger="proton_workflow_connector.tools"):
+        with pytest.raises(Exception):  # noqa: B017
+            asyncio.run(server.call_tool("read_mail", {"message_id": "7"}))
+
+    assert len(_tool_failure_records(caplog)[0].getMessage()) < 700
