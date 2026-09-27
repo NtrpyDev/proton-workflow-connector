@@ -500,3 +500,82 @@ def test_hidden_tools_refuse_clearly_when_called(name, arguments, match, caplog)
 def test_unknown_denied_tool_fails_server_startup():
     with pytest.raises(ValueError, match="unknown tool names: send_mial"):
         build_server(settings=Settings(denied_tools=("send_mial",)))
+
+
+BEARER_TOKEN = "s3cret-static-token-for-tests"
+INITIALIZE_REQUEST = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+}
+MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+
+
+def _post_initialize(settings: Settings, headers: dict | None = None):
+    import httpx
+
+    app = build_server(settings=settings).streamable_http_app()
+
+    async def post():
+        # Run the app's lifespan (the MCP session manager) around the request, as uvicorn would.
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+                response = await client.post(
+                    "/mcp", json=INITIALIZE_REQUEST, headers={**MCP_HEADERS, **(headers or {})}
+                )
+                await response.aread()
+                return response
+
+    return asyncio.run(post())
+
+
+def test_bearer_token_rejects_requests_without_authorization():
+    response = _post_initialize(Settings(bearer_token=BEARER_TOKEN))
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"].startswith("Bearer")
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        "Bearer wrong-token",
+        f"Bearer {BEARER_TOKEN}x",
+        f"Basic {BEARER_TOKEN}",
+        BEARER_TOKEN,
+        "Bearer ",
+    ],
+)
+def test_bearer_token_rejects_wrong_credentials(authorization):
+    response = _post_initialize(Settings(bearer_token=BEARER_TOKEN), {"Authorization": authorization})
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "bearer"])
+def test_bearer_token_accepts_the_configured_token(scheme):
+    response = _post_initialize(Settings(bearer_token=BEARER_TOKEN), {"Authorization": f"{scheme} {BEARER_TOKEN}"})
+
+    assert response.status_code == 200
+    assert "serverInfo" in response.text
+
+
+def test_no_bearer_token_configured_keeps_http_open_as_before():
+    response = _post_initialize(Settings())
+
+    assert response.status_code == 200
+    assert "serverInfo" in response.text
+
+
+def test_bearer_token_and_oauth_are_mutually_exclusive():
+    settings = Settings(
+        bearer_token=BEARER_TOKEN,
+        oauth_issuer_url="https://issuer.example.com",
+        oauth_audience="https://mail.example.com/mcp",
+        oauth_resource_server_url="https://mail.example.com/mcp",
+    )
+
+    with pytest.raises(RuntimeError, match="PROTON_MCP_BEARER_TOKEN"):
+        _validate_http_security("streamable-http", "127.0.0.1", settings)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 from typing import Any
 from urllib.parse import urlparse
@@ -79,3 +82,53 @@ def _token_scopes(claims: dict[str, Any]) -> list[str]:
     if isinstance(value, list):
         return [str(item) for item in value]
     return []
+
+
+class StaticBearerTokenMiddleware:
+    """ASGI middleware requiring ``Authorization: Bearer <token>`` on every HTTP request.
+
+    A shared-secret gate for local deployments where OAuth is overkill but other local processes
+    (containers on the host network, other users) must not reach the connector. Both sides are
+    hashed before a constant-time comparison so neither the content nor the length of the expected
+    token leaks through timing. Lifespan events pass through untouched.
+    """
+
+    def __init__(self, app: Any, token: str) -> None:
+        if not token:
+            raise ValueError("StaticBearerTokenMiddleware requires a non-empty token")
+        self.app = app
+        self._expected_digest = hashlib.sha256(token.encode()).digest()
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket") or self._authorized(scope):
+            await self.app(scope, receive, send)
+            return
+        logger.warning(
+            "Rejected unauthenticated request: %s %s", scope.get("method", scope["type"]), scope.get("path", "")
+        )
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = json.dumps({"error": "invalid_token", "error_description": "Missing or invalid bearer token"}).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"www-authenticate", b'Bearer error="invalid_token"'),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    def _authorized(self, scope: dict[str, Any]) -> bool:
+        values = [value for name, value in scope.get("headers", []) if name.lower() == b"authorization"]
+        if len(values) != 1:
+            return False
+        scheme, _, credentials = values[0].decode("latin-1").strip().partition(" ")
+        if scheme.lower() != "bearer":
+            return False
+        provided_digest = hashlib.sha256(credentials.strip().encode("latin-1")).digest()
+        return hmac.compare_digest(provided_digest, self._expected_digest)

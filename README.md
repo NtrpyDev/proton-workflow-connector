@@ -174,6 +174,7 @@ This connector processes private mail. Its defaults and boundaries are intention
 - **Bound bulk operations.** Bulk tools require explicit numeric UIDs and default to a maximum of 50 messages per call.
 - **Scope each instance.** `PROTON_MCP_READ_ONLY`, `PROTON_MCP_ALLOW_SEND=false`, `PROTON_MCP_ALLOWED_ACTIONS`, and `PROTON_MCP_DENIED_TOOLS` limit what a connector instance can do; tools they always refuse are hidden from `list_tools` and refused if called.
 - **Restrict senders.** Mail can only be sent from `PROTON_BRIDGE_EMAIL` or an address in `PROTON_BRIDGE_SENDER_ADDRESSES`.
+- **Lock down local HTTP.** Set `PROTON_MCP_BEARER_TOKEN` so a localhost Streamable HTTP instance only answers clients that send `Authorization: Bearer <token>`.
 - **Protect remote access.** Non-local HTTP deployments require deliberate Host/Origin policy; internet deployments require HTTPS and an external OAuth/OIDC provider.
 - **Limit exposed data.** Optional audit records exclude addresses, message bodies, attachments, credentials, and tokens.
 - **Treat events as untrusted input.** Email subjects and alias names can be attacker-controlled; webhook receivers and commands must validate event fields.

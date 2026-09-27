@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from urllib.parse import urlparse
 
 from . import __version__
-from .auth import OIDCTokenVerifier
+from .auth import OIDCTokenVerifier, StaticBearerTokenMiddleware
 from .config import Settings, load_settings
 from .imap_client import BridgeMailClient
 from .redaction import redact_text
@@ -1094,7 +1094,9 @@ def _new_fastmcp(
             resource_server_url=AnyHttpUrl(settings.oauth_resource_server_url),
             required_scopes=[settings.oauth_base_scope],
         )
-    return _connector_server_class(FastMCP)(name, **kwargs)
+    server = _connector_server_class(FastMCP)(name, **kwargs)
+    server._connector_bearer_token = settings.bearer_token
+    return server
 
 
 def _connector_server_class(FastMCP):
@@ -1103,6 +1105,14 @@ def _connector_server_class(FastMCP):
     class ConnectorMCP(FastMCP):
         # Tool name -> reason, for tools _hide_blocked_tools unregistered.
         _connector_blocked_tools: dict[str, str] = {}
+        # PROTON_MCP_BEARER_TOKEN; empty means no static bearer check.
+        _connector_bearer_token: str = ""
+
+        def streamable_http_app(self):
+            app = super().streamable_http_app()
+            if self._connector_bearer_token:
+                app.add_middleware(StaticBearerTokenMiddleware, token=self._connector_bearer_token)
+            return app
 
         async def call_tool(self, name, arguments):
             try:
@@ -1154,6 +1164,10 @@ def _validate_http_security(transport: str, host: str, settings: Settings) -> bo
             "and PROTON_MCP_OAUTH_RESOURCE_SERVER_URL"
         )
     oauth_enabled = all(oauth_values)
+    if oauth_enabled and settings.bearer_token:
+        raise RuntimeError(
+            "PROTON_MCP_BEARER_TOKEN and OAuth both use the Authorization header; configure only one of them"
+        )
     if oauth_enabled:
         _require_https_or_loopback("PROTON_MCP_OAUTH_ISSUER_URL", settings.oauth_issuer_url)
         _require_https_or_loopback(

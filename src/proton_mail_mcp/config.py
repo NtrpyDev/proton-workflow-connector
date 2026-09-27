@@ -54,6 +54,7 @@ class Settings:
     allow_send: bool = True
     allowed_actions: tuple[str, ...] = ()
     denied_tools: tuple[str, ...] = ()
+    bearer_token: str = ""
     bulk_limit: int = 50
     body_preview_chars: int = 500
     max_body_chars: int = 20_000
@@ -137,6 +138,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         allow_send=_env_bool(source, "PROTON_MCP_ALLOW_SEND", True),
         allowed_actions=_env_list(source, "PROTON_MCP_ALLOWED_ACTIONS"),
         denied_tools=_env_list(source, "PROTON_MCP_DENIED_TOOLS"),
+        bearer_token=source.get("PROTON_MCP_BEARER_TOKEN", "").strip(),
         bulk_limit=_env_int(source, "PROTON_MCP_BULK_LIMIT", 50),
         body_preview_chars=_env_int(source, "PROTON_MCP_BODY_PREVIEW_CHARS", 500),
         max_body_chars=_env_int(source, "PROTON_MCP_MAX_BODY_CHARS", 20_000),

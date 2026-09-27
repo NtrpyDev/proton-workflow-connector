@@ -46,3 +46,9 @@ def test_denied_tools_are_parsed_from_a_comma_list():
 
     assert settings.denied_tools == ("simplelogin_toggle_alias", "unsubscribe")
     assert load_settings({}).denied_tools == ()
+
+
+def test_bearer_token_is_read_and_trimmed():
+    assert load_settings({"PROTON_MCP_BEARER_TOKEN": "  abc123  "}).bearer_token == "abc123"
+    assert load_settings({"PROTON_MCP_BEARER_TOKEN": "   "}).bearer_token == ""
+    assert load_settings({}).bearer_token == ""
