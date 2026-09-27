@@ -131,9 +131,11 @@ def save_cursor_in_process(path: str, name: str, cursor_uid: int, barrier) -> No
 
 class FakeIMAP:
     instances: list[FakeIMAP] = []
-    uidnext = 20
+    uidnext: int | None = 20
     uidvalidity = 7
+    messages: int | None = 12
     search_uids = b"18 19"
+    search_response: tuple | None = None
 
     def __init__(self, host: str, port: int) -> None:
         self.host = host
@@ -149,7 +151,13 @@ class FakeIMAP:
 
     def status(self, name, fields):
         self.commands.append(("status", name, fields))
-        return "OK", [f"{name} (UIDNEXT {FakeIMAP.uidnext} UIDVALIDITY {FakeIMAP.uidvalidity})".encode()]
+        items = []
+        if FakeIMAP.messages is not None:
+            items.append(f"MESSAGES {FakeIMAP.messages}")
+        if FakeIMAP.uidnext is not None:
+            items.append(f"UIDNEXT {FakeIMAP.uidnext}")
+        items.append(f"UIDVALIDITY {FakeIMAP.uidvalidity}")
+        return "OK", [f"{name} ({' '.join(items)})".encode()]
 
     def select(self, folder, readonly: bool = False):
         self.commands.append(("select", folder, readonly))
@@ -159,6 +167,8 @@ class FakeIMAP:
         self.commands.append(("uid", command, args))
         command = command.upper()
         if command == "SEARCH":
+            if FakeIMAP.search_response is not None:
+                return FakeIMAP.search_response
             return "OK", [FakeIMAP.search_uids]
         if command == "FETCH":
             uid = args[0]
@@ -171,7 +181,9 @@ def reset_fake():
     FakeIMAP.instances.clear()
     FakeIMAP.uidnext = 20
     FakeIMAP.uidvalidity = 7
+    FakeIMAP.messages = 12
     FakeIMAP.search_uids = b"18 19"
+    FakeIMAP.search_response = None
 
 
 def test_poll_folder_baselines_on_first_run_without_flooding():
@@ -220,6 +232,75 @@ def test_poll_folder_limit_truncates_and_flags_more():
     assert [message["uid"] for message in result["messages"]] == ["11", "12"]
     assert result["cursor_uid"] == 12  # cursor advances only past delivered messages
     assert result["more"] is True
+
+
+def _searched(conn) -> bool:
+    return any(cmd[0] == "uid" and cmd[1] == "SEARCH" for cmd in conn.commands)
+
+
+def test_poll_folder_requests_message_count_with_status():
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    client.poll_folder(folder="INBOX", last_uid=17, uid_validity=7)
+
+    assert ("status", '"INBOX"', "(MESSAGES UIDNEXT UIDVALIDITY)") in FakeIMAP.instances[0].commands
+
+
+def test_poll_folder_empty_mailbox_returns_nothing_without_search():
+    # Bridge (gluon) answers a UID range SEARCH on an empty mailbox with NO "no such message".
+    FakeIMAP.messages = 0
+    FakeIMAP.search_response = ("NO", [b"no such message"])
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    result = client.poll_folder(folder="INBOX", last_uid=5, uid_validity=7)
+
+    assert result["messages"] == []
+    assert result["cursor_uid"] == 5
+    assert result["uid_validity"] == 7
+    assert result["baseline"] is False and result["reset"] is False and result["more"] is False
+    assert not _searched(FakeIMAP.instances[0])
+
+
+def test_poll_folder_head_at_or_below_cursor_returns_nothing_without_search():
+    FakeIMAP.uidnext = 20  # head UID 19
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    at_head = client.poll_folder(folder="INBOX", last_uid=19, uid_validity=7)
+    past_head = client.poll_folder(folder="INBOX", last_uid=25, uid_validity=7)
+
+    assert at_head["messages"] == [] and at_head["cursor_uid"] == 19
+    assert past_head["messages"] == [] and past_head["cursor_uid"] == 25
+    assert not any(_searched(conn) for conn in FakeIMAP.instances)
+
+
+def test_poll_folder_treats_no_such_message_search_as_no_new_mail():
+    # Non-empty mailbox, but everything past the cursor has been moved away.
+    FakeIMAP.search_response = ("NO", [b"no such message"])
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    result = client.poll_folder(folder="INBOX", last_uid=10, uid_validity=7)
+
+    assert result["messages"] == []
+    assert result["cursor_uid"] == 10
+    assert result["more"] is False
+    assert _searched(FakeIMAP.instances[0])
+
+
+def test_poll_folder_still_raises_other_search_failures():
+    FakeIMAP.search_response = ("NO", [b"server unavailable"])
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    with pytest.raises(RuntimeError, match="server unavailable"):
+        client.poll_folder(folder="INBOX", last_uid=10, uid_validity=7)
+
+
+@pytest.mark.parametrize("last_uid, uid_validity", [(0, None), (10, 7)])
+def test_poll_folder_raises_when_status_lacks_uidnext(last_uid, uid_validity):
+    FakeIMAP.uidnext = None
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    with pytest.raises(RuntimeError, match="UIDNEXT"):
+        client.poll_folder(folder="INBOX", last_uid=last_uid, uid_validity=uid_validity)
 
 
 def test_sign_payload_matches_reference_hmac():

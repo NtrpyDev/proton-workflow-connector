@@ -298,11 +298,14 @@ class BridgeMailClient:
             starred=starred,
         )
         with self._imap() as conn:
-            status, data = conn.status(_mailbox_arg(folder), "(UIDNEXT UIDVALIDITY)")
+            status, data = conn.status(_mailbox_arg(folder), "(MESSAGES UIDNEXT UIDVALIDITY)")
             _require_ok(status, data)
             stats = _parse_status(data)
             current_validity = stats.get("uidvalidity")
-            uid_next = stats.get("uidnext", 0)
+            if "uidnext" not in stats:
+                # Defaulting to 0 would pin the cursor at 0 and silently report "no new mail" forever.
+                raise RuntimeError(f"IMAP STATUS for {folder!r} did not report UIDNEXT; cannot poll for new mail")
+            uid_next = stats["uidnext"]
             head_uid = max(uid_next - 1, 0)
 
             baseline = uid_validity is None and last_uid == 0
@@ -319,9 +322,30 @@ class BridgeMailClient:
                     "reset": validity_changed,
                 }
 
+            no_new_mail = {
+                "folder": folder,
+                "messages": [],
+                "cursor_uid": last_uid,
+                "uid_validity": current_validity,
+                "baseline": False,
+                "reset": False,
+                "more": False,
+            }
+            # Nothing newer than the cursor can exist. Bridge (gluon) also rejects a UID range
+            # SEARCH on an empty mailbox with "no such message" instead of returning nothing.
+            if stats.get("messages") == 0 or head_uid <= last_uid:
+                return no_new_mail
+
             self._select(conn, folder, readonly=True)
-            status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", *criteria)
-            _require_ok(status, data)
+            try:
+                status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", *criteria)
+                _require_ok(status, data)
+            except Exception as exc:
+                # The same gluon refusal can surface when every message past the cursor has been
+                # moved away; there is still nothing new to deliver, so keep the cursor where it is.
+                if _is_missing_message_error(exc):
+                    return no_new_mail
+                raise
             new_uids = sorted((uid for uid in _split_uid_data(data) if int(uid) > last_uid), key=int)
             delivered = new_uids[:limit] if limit else new_uids
             messages = [asdict(self._fetch_summary(conn, uid)) for uid in delivered]
