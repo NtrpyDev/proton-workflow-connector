@@ -23,6 +23,35 @@ from .redaction import redact_text
 
 UID_RE = re.compile(r"^\d+$")
 
+SUMMARY_HEADER_FIELDS = "SUBJECT FROM TO DATE MESSAGE-ID"
+# Header fields that mark bulk, list or automated mail, plus Cc. Fetched only when a caller asks
+# (include_headers=true) so ordinary search results stay small; bodies are never downloaded.
+CLASSIFICATION_HEADER_FIELDS = (
+    "CC",
+    "LIST-UNSUBSCRIBE",
+    "LIST-UNSUBSCRIBE-POST",
+    "LIST-ID",
+    "PRECEDENCE",
+    "AUTO-SUBMITTED",
+    "FEEDBACK-ID",
+    "X-SG-EID",
+    "X-SES-OUTGOING",
+    "X-MAILGUN-SID",
+    "X-MAILGUN-TAG",
+    "X-MAILGUN-VARIABLES",
+    "X-CAMPAIGN",
+    "X-CAMPAIGNID",
+    "X-CAMPAIGN-ID",
+    "X-MC-USER",
+    "X-MANDRILL-USER",
+    "X-CSA-COMPLAINTS",
+    # SimpleLogin forwards replace List-Unsubscribe with their own and keep the sender's here.
+    "X-SIMPLELOGIN-TYPE",
+    "X-SIMPLELOGIN-ORIGINAL-LIST-UNSUBSCRIBE",
+    "X-SIMPLELOGIN-ORIGINAL-LIST-UNSUBSCRIBE-POST",
+)
+MAX_CLASSIFICATION_HEADER_CHARS = 200
+
 
 def _is_loopback_host(host: str) -> bool:
     normalized = host.strip().removeprefix("[").removesuffix("]").rstrip(".").casefold()
@@ -184,6 +213,7 @@ class BridgeMailClient:
         smaller: int | None = None,
         has_attachment: bool | None = None,
         limit: int = 10,
+        include_headers: bool = False,
     ) -> list[dict[str, Any]]:
         criteria = build_search_criteria(
             query=query,
@@ -204,7 +234,7 @@ class BridgeMailClient:
             _require_ok(status, data)
             uids = _split_uid_data(data)
             selected = uids[-max(limit, 0) :] if limit else uids
-            return [asdict(self._fetch_summary(conn, uid)) for uid in reversed(selected)]
+            return [self._summary_dict(conn, uid, include_headers=include_headers) for uid in reversed(selected)]
 
     def search_all_mail(
         self,
@@ -222,6 +252,7 @@ class BridgeMailClient:
         has_attachment: bool | None = None,
         folders: Sequence[str] | None = None,
         limit: int = 50,
+        include_headers: bool = False,
     ) -> dict[str, Any]:
         if limit < 0 or limit > self.settings.search_all_limit:
             raise ValueError(f"limit must be between 0 and {self.settings.search_all_limit}")
@@ -250,6 +281,7 @@ class BridgeMailClient:
                     smaller=smaller,
                     has_attachment=has_attachment,
                     limit=limit,
+                    include_headers=include_headers,
                 )
                 for result in results:
                     result["folder"] = folder
@@ -281,6 +313,7 @@ class BridgeMailClient:
         unread: bool | None = None,
         starred: bool | None = None,
         limit: int = 50,
+        include_headers: bool = False,
     ) -> dict[str, Any]:
         """Return messages that arrived after a stored cursor, for trigger and webhook workflows.
 
@@ -348,7 +381,7 @@ class BridgeMailClient:
                 raise
             new_uids = sorted((uid for uid in _split_uid_data(data) if int(uid) > last_uid), key=int)
             delivered = new_uids[:limit] if limit else new_uids
-            messages = [asdict(self._fetch_summary(conn, uid)) for uid in delivered]
+            messages = [self._summary_dict(conn, uid, include_headers=include_headers) for uid in delivered]
             cursor_uid = int(delivered[-1]) if delivered else last_uid
             return {
                 "folder": folder,
@@ -359,6 +392,127 @@ class BridgeMailClient:
                 "reset": False,
                 "more": len(new_uids) > len(delivered),
             }
+
+    def search_uids(
+        self,
+        *,
+        folder: str = "INBOX",
+        query: str | None = None,
+        from_: str | None = None,
+        subject: str | None = None,
+        since: str | None = None,
+        before: str | None = None,
+        unread: bool | None = None,
+        starred: bool | None = None,
+        within: Sequence[str] | None = None,
+        limit: int = 0,
+    ) -> dict[str, Any]:
+        """Return only the UIDs matching IMAP criteria, oldest first, without fetching any message data.
+
+        ``within`` restricts the answer to those UIDs, which tells a caller which of a set of UIDs
+        still exist in the folder. ``limit`` (0 = no limit) keeps the oldest matches.
+        """
+        if limit < 0:
+            raise ValueError("limit must be zero or greater")
+        wanted = {_validate_uid(uid) for uid in within} if within is not None else None
+        criteria = build_search_criteria(
+            query=query,
+            from_=from_,
+            subject=subject,
+            since=since,
+            before=before,
+            unread=unread,
+            starred=starred,
+        )
+        with self._imap() as conn:
+            self._select(conn, folder, readonly=True)
+            try:
+                status, data = conn.uid("SEARCH", None, *(criteria or ["ALL"]))
+                _require_ok(status, data)
+            except Exception as exc:
+                # Bridge (gluon) answers a search of an empty folder with "no such message".
+                if _is_missing_message_error(exc):
+                    return {"folder": folder, "uids": [], "count": 0, "total": 0}
+                raise
+        uids = sorted(_split_uid_data(data), key=int)
+        if wanted is not None:
+            uids = [uid for uid in uids if uid in wanted]
+        selected = uids[:limit] if limit else uids
+        return {"folder": folder, "uids": selected, "count": len(selected), "total": len(uids)}
+
+    def list_sent_recipients(
+        self,
+        *,
+        folder: str | None = None,
+        since_uid: int = 0,
+        uid_validity: int | None = None,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Return sender, recipients and subject of Sent messages after ``since_uid``, oldest first.
+
+        Only the From/To/Cc/Bcc/Subject header fields are fetched, in one FETCH per call. The result's
+        ``cursor_uid`` and ``uid_validity`` are the position to pass back next time; when the folder's
+        UIDVALIDITY changed, the scan restarts from the beginning and ``reset`` is true.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if since_uid < 0:
+            raise ValueError("since_uid must be zero or greater")
+        folder = folder or self.settings.sent_folder
+        with self._imap() as conn:
+            status, data = conn.status(_mailbox_arg(folder), "(MESSAGES UIDNEXT UIDVALIDITY)")
+            _require_ok(status, data)
+            stats = _parse_status(data)
+            current_validity = stats.get("uidvalidity")
+            reset = uid_validity is not None and current_validity is not None and current_validity != uid_validity
+            start = 0 if reset else since_uid
+            result: dict[str, Any] = {
+                "folder": folder,
+                "messages": [],
+                "cursor_uid": start,
+                "uid_validity": current_validity,
+                "reset": reset,
+                "more": False,
+            }
+            if "uidnext" not in stats:
+                raise RuntimeError(f"IMAP STATUS for {folder!r} did not report UIDNEXT")
+            if stats.get("messages") == 0 or stats["uidnext"] - 1 <= start:
+                return result
+            self._select(conn, folder, readonly=True)
+            try:
+                status, data = conn.uid("SEARCH", None, "UID", f"{start + 1}:*")
+                _require_ok(status, data)
+            except Exception as exc:
+                if _is_missing_message_error(exc):
+                    return result
+                raise
+            uids = sorted((uid for uid in _split_uid_data(data) if int(uid) > start), key=int)
+            batch = uids[:limit]
+            if not batch:
+                return result
+            status, data = conn.uid("FETCH", ",".join(batch), "(BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT)])")
+            _require_ok(status, data)
+        messages = []
+        for item in data or []:
+            if not isinstance(item, tuple) or len(item) < 2 or not isinstance(item[1], bytes):
+                continue
+            message = BytesParser(policy=policy.compat32).parsebytes(item[1])
+            recipients = [
+                address.lower()
+                for _name, address in getaddresses(
+                    [str(value) for field in ("To", "Cc", "Bcc") for value in message.get_all(field, [])]
+                )
+                if "@" in address
+            ]
+            messages.append(
+                {
+                    "sender": parseaddr(str(message.get("From") or ""))[1].lower() or None,
+                    "recipients": list(dict.fromkeys(recipients)),
+                    "subject": _header(message, "Subject"),
+                }
+            )
+        result.update(messages=messages, cursor_uid=int(batch[-1]), more=len(uids) > len(batch))
+        return result
 
     def idle_wait(self, *, folder: str = "INBOX", timeout: float = 60.0) -> bool:
         """Block on IMAP IDLE until the folder changes or ``timeout`` elapses, for low-latency triggers.
@@ -1523,7 +1677,10 @@ class BridgeMailClient:
             "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID)] FLAGS)",
         )
         message = BytesParser(policy=policy.default).parsebytes(raw)
-        flags = _extract_flags(data)
+        return self._summary_from_message(uid, message, _extract_flags(data))
+
+    @staticmethod
+    def _summary_from_message(uid: str, message: Message, flags: list[str]) -> MessageSummary:
         return MessageSummary(
             uid=uid,
             subject=_header(message, "Subject"),
@@ -1533,6 +1690,27 @@ class BridgeMailClient:
             message_id=_header(message, "Message-ID"),
             flags=flags,
         )
+
+    def _summary_dict(self, conn: Any, uid: str, *, include_headers: bool = False) -> dict[str, Any]:
+        """A message summary as a dict; with ``include_headers`` it adds ``cc`` and a ``headers`` map.
+
+        ``headers`` holds only the classification header fields present on the message, keyed by
+        lower-case name, each value flattened to one line and capped at 200 characters.
+        """
+        if not include_headers:
+            return asdict(self._fetch_summary(conn, uid))
+        fields = f"{SUMMARY_HEADER_FIELDS} {' '.join(CLASSIFICATION_HEADER_FIELDS)}"
+        raw, data = _fetch_message_data(conn, uid, f"(BODY.PEEK[HEADER.FIELDS ({fields})] FLAGS)")
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        summary = asdict(self._summary_from_message(uid, message, _extract_flags(data)))
+        headers: dict[str, str] = {}
+        for name in CLASSIFICATION_HEADER_FIELDS[1:]:
+            value = _header_text(message, name)
+            if value is not None:
+                headers[name.lower()] = value[:MAX_CLASSIFICATION_HEADER_CHARS]
+        summary["cc"] = _header_text(message, "Cc")
+        summary["headers"] = headers
+        return summary
 
     def _message_to_dict(
         self,
@@ -1768,6 +1946,14 @@ def _single_flag(flags: str) -> str:
 def _header(message: Message, name: str) -> str | None:
     value = message.get(name)
     return str(value) if value is not None else None
+
+
+def _header_text(message: Message, name: str) -> str | None:
+    """A header value flattened to one line, or None when absent."""
+    value = message.get(name)
+    if value is None:
+        return None
+    return " ".join(str(value).split())
 
 
 def _parse_authentication(message: Message) -> dict[str, Any]:

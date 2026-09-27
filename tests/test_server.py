@@ -39,7 +39,7 @@ def test_server_registers_complete_tool_surface():
 
     names = asyncio.run(list_names())
 
-    assert len(names) == 69
+    assert len(names) == 72
     assert {
         "download_attachment",
         "reply_mail",
@@ -374,7 +374,8 @@ def test_long_tool_error_messages_are_truncated(caplog):
 ALL_TOOLS = frozenset(
     """
     list_folders folder_status create_folder rename_folder delete_folder subscribe_folder unsubscribe_folder
-    search_mail search_all_mail poll_mailbox ack_mailbox poll_aliases read_mail read_thread get_headers
+    search_mail search_all_mail search_uids list_sent_recipients wait_for_mail poll_mailbox ack_mailbox poll_aliases
+    read_mail read_thread get_headers
     inspect_attachments download_attachment send_mail reply_mail reply_all forward_mail draft_reply draft_forward
     create_draft update_draft delete_draft send_draft mark_read mark_unread star_message unstar_message
     move_message copy_message list_labels apply_label remove_label unsubscribe archive_message trash_message
@@ -434,7 +435,7 @@ def test_every_tool_has_a_policy_mapping():
 
 
 def test_default_settings_hide_nothing():
-    assert len(_listed_tools(build_server(settings=Settings()))) == 69
+    assert len(_listed_tools(build_server(settings=Settings()))) == 72
 
 
 def test_read_only_hides_every_write_and_destructive_tool():
@@ -579,3 +580,75 @@ def test_bearer_token_and_oauth_are_mutually_exclusive():
 
     with pytest.raises(RuntimeError, match="PROTON_MCP_BEARER_TOKEN"):
         _validate_http_security("streamable-http", "127.0.0.1", settings)
+
+
+class SorterSupportClient:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def idle_wait(self, **kwargs):
+        self.calls.append(("idle_wait", kwargs))
+        return True
+
+    def search_uids(self, **kwargs):
+        self.calls.append(("search_uids", kwargs))
+        return {"folder": kwargs["folder"], "uids": ["3"], "count": 1, "total": 1}
+
+    def list_sent_recipients(self, **kwargs):
+        self.calls.append(("list_sent_recipients", kwargs))
+        return {"folder": "Sent", "messages": [], "cursor_uid": 0, "uid_validity": 1, "reset": False, "more": False}
+
+    def search_mail(self, **kwargs):
+        self.calls.append(("search_mail", kwargs))
+        return []
+
+
+def test_wait_for_mail_idles_and_caps_timeout_below_the_deadline():
+    client = SorterSupportClient()
+    server = build_server(settings=Settings(operation_deadline=90.0), mail_client=client)
+
+    result = asyncio.run(_call_json(server, "wait_for_mail", {"folder": "INBOX", "timeout": 600}))
+
+    assert result["folder"] == "INBOX" and result["idle_supported"] is True
+    assert client.calls == [("idle_wait", {"folder": "INBOX", "timeout": 75})]
+
+
+def test_sorter_support_tools_forward_arguments():
+    client = SorterSupportClient()
+    server = build_server(settings=Settings(), mail_client=client)
+
+    asyncio.run(server.call_tool("search_uids", {"folder": "Folders/Codes", "before": "24-Sep-2026", "within": ["3"]}))
+    asyncio.run(server.call_tool("list_sent_recipients", {"since_uid": 4, "uid_validity": 1}))
+    asyncio.run(server.call_tool("search_mail", {"include_headers": True, "limit": 1}))
+
+    assert client.calls[0] == (
+        "search_uids",
+        {
+            "folder": "Folders/Codes",
+            "query": None,
+            "from_": None,
+            "subject": None,
+            "since": None,
+            "before": "24-Sep-2026",
+            "unread": None,
+            "starred": None,
+            "within": ["3"],
+            "limit": 0,
+        },
+    )
+    assert client.calls[1] == (
+        "list_sent_recipients",
+        {"folder": None, "since_uid": 4, "uid_validity": 1, "limit": 500},
+    )
+    assert client.calls[2][1]["include_headers"] is True
+
+
+def test_sorter_support_tools_are_read_only_and_survive_read_only_mode():
+    async def annotations():
+        return {tool.name: tool.annotations for tool in await build_server().list_tools()}
+
+    ann = asyncio.run(annotations())
+    listed = _listed_tools(build_server(settings=Settings(read_only=True)))
+    for name in ("search_uids", "list_sent_recipients", "wait_for_mail"):
+        assert ann[name].readOnlyHint is True
+        assert name in listed

@@ -1040,3 +1040,190 @@ def test_idle_wait_returns_true_on_timeout_without_activity():
 def test_idle_wait_falls_back_when_idle_unsupported():
     client = BridgeMailClient(settings(), imap_factory=lambda h, p: NoIdleConn())
     assert client.idle_wait(folder="INBOX", timeout=5) is False
+
+
+# --- Sorter support: classification headers, UID-only search, Sent recipients ----------------
+
+
+def bulk_message_bytes() -> bytes:
+    return (
+        "From: Shop <deals@shop.example>\r\n"
+        "To: user@example.com\r\n"
+        "Cc: Friend <friend@example.com>\r\n"
+        "Subject: Sale\r\n"
+        "Date: Tue, 01 Jan 2030 00:00:00 +0000\r\n"
+        "Message-ID: <sale@shop.example>\r\n"
+        "List-Unsubscribe: <https://shop.example/unsub>,\r\n <mailto:unsub@shop.example>\r\n"
+        "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+        "Precedence: bulk\r\n"
+        f"Feedback-ID: {'x' * 300}\r\n"
+        "\r\n"
+    ).encode()
+
+
+def _fetch_items(instance) -> list[str]:
+    return [command[2][1] for command in instance.commands if command[:2] == ("uid", "FETCH")]
+
+
+def test_search_mail_default_summary_fetch_is_unchanged():
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    result = client.search_mail(limit=1)
+
+    assert _fetch_items(FakeIMAP.instances[0]) == ["(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID)] FLAGS)"]
+    assert "headers" not in result[0] and "cc" not in result[0]
+
+
+def test_search_mail_include_headers_returns_present_bulk_fields_only():
+    FakeIMAP.messages = {"102": bulk_message_bytes()}
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    result = client.search_mail(limit=1, include_headers=True)[0]
+
+    fetched = _fetch_items(FakeIMAP.instances[0])[0]
+    assert fetched.startswith("(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID CC LIST-UNSUBSCRIBE")
+    assert "BODY.PEEK[]" not in fetched and "RFC822" not in fetched
+    assert result["subject"] == "Sale"
+    assert result["cc"] == "Friend <friend@example.com>"
+    assert result["headers"]["list-unsubscribe"] == "<https://shop.example/unsub>, <mailto:unsub@shop.example>"
+    assert result["headers"]["list-unsubscribe-post"] == "List-Unsubscribe=One-Click"
+    assert result["headers"]["precedence"] == "bulk"
+    assert len(result["headers"]["feedback-id"]) == 200
+    assert "list-id" not in result["headers"] and "cc" not in result["headers"]
+
+
+def test_poll_and_search_all_pass_include_headers_through():
+    FakeIMAP.messages = {"101": bulk_message_bytes(), "102": bulk_message_bytes()}
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    polled = client.poll_folder(last_uid=10, uid_validity=7, include_headers=True)
+    searched = client.search_all_mail(folders=["INBOX"], limit=5, include_headers=True)
+
+    assert [message["headers"]["precedence"] for message in polled["messages"]] == ["bulk", "bulk"]
+    assert searched["messages"][0]["headers"]["precedence"] == "bulk"
+
+
+def test_search_uids_returns_sorted_uids_without_fetching():
+    FakeIMAP.search_result = b"9 3 12"
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    result = client.search_uids(folder="Folders/News", before="01-Sep-2026")
+
+    assert result == {"folder": "Folders/News", "uids": ["3", "9", "12"], "count": 3, "total": 3}
+    commands = FakeIMAP.instances[0].commands
+    assert ("select", '"Folders/News"', True) in commands
+    assert ("uid", "SEARCH", (None, "BEFORE", "01-Sep-2026")) in commands
+    assert not _fetch_items(FakeIMAP.instances[0])
+
+
+def test_search_uids_defaults_to_all_and_filters_within_and_limit():
+    FakeIMAP.search_result = b"1 2 3 4"
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    within = client.search_uids(within=["4", "2", "77"])
+    limited = client.search_uids(limit=2)
+
+    assert ("uid", "SEARCH", (None, "ALL")) in FakeIMAP.instances[0].commands
+    assert within["uids"] == ["2", "4"]
+    assert limited == {"folder": "INBOX", "uids": ["1", "2"], "count": 2, "total": 4}
+    with pytest.raises(ValueError):
+        client.search_uids(within=["not-a-uid"])
+
+
+def test_search_uids_treats_bridge_missing_message_refusal_as_empty(monkeypatch):
+    def refuse(self, command, *args):
+        return "NO", [b"no such message"]
+
+    monkeypatch.setattr(FakeIMAP, "uid", refuse)
+    client = BridgeMailClient(settings(), imap_factory=FakeIMAP)
+
+    assert client.search_uids(folder="Folders/Codes") == {"folder": "Folders/Codes", "uids": [], "count": 0, "total": 0}
+
+
+class SentIMAP(FakeIMAP):
+    uidnext = 13
+    uidvalidity = 7
+    sent: dict[str, bytes] = {}
+
+    def status(self, name, fields):
+        self.commands.append(("status", name, fields))
+        count = len(SentIMAP.sent)
+        return "OK", [
+            f"{name} (MESSAGES {count} UIDNEXT {SentIMAP.uidnext} UIDVALIDITY {SentIMAP.uidvalidity})".encode()
+        ]
+
+    def uid(self, command, *args):
+        self.commands.append(("uid", command, args))
+        if command == "SEARCH":
+            start = int(args[2].split(":")[0])
+            return "OK", [" ".join(uid for uid in SentIMAP.sent if int(uid) >= start).encode()]
+        if command == "FETCH":
+            data: list = []
+            for index, uid in enumerate(args[0].split(","), 1):
+                data.append(
+                    (
+                        f"{index} (UID {uid} BODY[HEADER.FIELDS (FROM TO CC BCC SUBJECT)] {{1}}".encode(),
+                        SentIMAP.sent[uid],
+                    )
+                )
+                data.append(b")")
+            return "OK", data
+        raise AssertionError(command)
+
+
+def sent_bytes(to: str, cc: str = "", subject: str = "Hi") -> bytes:
+    cc_line = f"Cc: {cc}\r\n" if cc else ""
+    return f"From: Me <ME@example.com>\r\nTo: {to}\r\n{cc_line}Subject: {subject}\r\n\r\n".encode()
+
+
+@pytest.fixture
+def sent_folder():
+    SentIMAP.uidnext = 13
+    SentIMAP.uidvalidity = 7
+    SentIMAP.sent = {
+        "10": sent_bytes("Alice <Alice@Example.com>", cc="bob@example.com, alice@example.com"),
+        "11": sent_bytes("unsubscribe@list.example", subject="unsubscribe"),
+        "12": sent_bytes("carol@example.com"),
+    }
+    return SentIMAP
+
+
+def test_list_sent_recipients_fetches_header_fields_in_one_command(sent_folder):
+    client = BridgeMailClient(settings(), imap_factory=sent_folder)
+
+    result = client.list_sent_recipients(limit=2)
+
+    assert result["folder"] == "Sent"
+    assert result["messages"] == [
+        {"sender": "me@example.com", "recipients": ["alice@example.com", "bob@example.com"], "subject": "Hi"},
+        {"sender": "me@example.com", "recipients": ["unsubscribe@list.example"], "subject": "unsubscribe"},
+    ]
+    assert (result["cursor_uid"], result["uid_validity"], result["more"], result["reset"]) == (11, 7, True, False)
+    fetches = [command for command in sent_folder.instances[0].commands if command[:2] == ("uid", "FETCH")]
+    assert fetches == [("uid", "FETCH", ("10,11", "(BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT)])"))]
+
+    following = client.list_sent_recipients(since_uid=11, uid_validity=7)
+    assert [message["recipients"] for message in following["messages"]] == [["carol@example.com"]]
+    assert (following["cursor_uid"], following["more"]) == (12, False)
+
+
+def test_list_sent_recipients_is_empty_at_head_and_rescans_after_reset(sent_folder):
+    client = BridgeMailClient(settings(), imap_factory=sent_folder)
+
+    at_head = client.list_sent_recipients(since_uid=12, uid_validity=7)
+    assert at_head["messages"] == [] and at_head["cursor_uid"] == 12
+    assert not any(command[:2] == ("uid", "SEARCH") for command in sent_folder.instances[-1].commands)
+
+    sent_folder.uidvalidity = 8
+    reset = client.list_sent_recipients(since_uid=12, uid_validity=7)
+    assert reset["reset"] is True
+    assert len(reset["messages"]) == 3 and reset["uid_validity"] == 8
+
+
+def test_list_sent_recipients_validates_arguments(sent_folder):
+    client = BridgeMailClient(settings(), imap_factory=sent_folder)
+
+    with pytest.raises(ValueError):
+        client.list_sent_recipients(limit=0)
+    with pytest.raises(ValueError):
+        client.list_sent_recipients(since_uid=-1)

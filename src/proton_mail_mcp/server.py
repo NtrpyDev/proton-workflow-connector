@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import time
 from collections.abc import Sequence
 from urllib.parse import urlparse
 
@@ -112,11 +113,14 @@ def build_server(
         smaller: int | None = None,
         has_attachment: bool | None = None,
         limit: int = 10,
+        include_headers: bool = False,
     ) -> list[dict]:
         """Search mail by IMAP criteria and return message summaries with numeric UIDs.
 
         `larger`/`smaller` filter by message size in bytes. `has_attachment` is a best-effort filter
         (matches multipart/mixed), so it catches most attachments but is not exhaustive.
+        `include_headers=true` adds `cc` and a `headers` map of bulk/list header fields
+        (List-Unsubscribe, List-Id, Precedence, Auto-Submitted, ESP feedback headers) to each summary.
         """
         return mail.search_mail(
             folder=folder,
@@ -132,6 +136,7 @@ def build_server(
             smaller=smaller,
             has_attachment=has_attachment,
             limit=limit,
+            include_headers=include_headers,
         )
 
     @mcp.tool()
@@ -149,10 +154,12 @@ def build_server(
         has_attachment: bool | None = None,
         folders: list[str] | None = None,
         limit: int = 50,
+        include_headers: bool = False,
     ) -> dict:
         """Search all selectable folders and deduplicate results by Message-ID.
 
         `larger`/`smaller` filter by size in bytes; `has_attachment` is a best-effort multipart/mixed filter.
+        `include_headers=true` adds `cc` and bulk/list header fields as in `search_mail`.
         """
         return mail.search_all_mail(
             query=query,
@@ -168,7 +175,71 @@ def build_server(
             has_attachment=has_attachment,
             folders=folders,
             limit=limit,
+            include_headers=include_headers,
         )
+
+    @mcp.tool()
+    def search_uids(
+        folder: str = "INBOX",
+        query: str | None = None,
+        sender: str | None = None,
+        subject: str | None = None,
+        since: str | None = None,
+        before: str | None = None,
+        unread: bool | None = None,
+        starred: bool | None = None,
+        within: list[str] | None = None,
+        limit: int = 0,
+    ) -> dict:
+        """Return only the numeric UIDs matching IMAP criteria (oldest first), fetching no message data.
+
+        Cheap enough for retention sweeps and existence checks: `within` restricts the answer to the
+        given UIDs, so it reports which of them are still in the folder. `limit=0` returns all.
+        """
+        return mail.search_uids(
+            folder=folder,
+            query=query,
+            from_=sender,
+            subject=subject,
+            since=since,
+            before=before,
+            unread=unread,
+            starred=starred,
+            within=within,
+            limit=limit,
+        )
+
+    @mcp.tool()
+    def list_sent_recipients(
+        folder: str | None = None,
+        since_uid: int = 0,
+        uid_validity: int | None = None,
+        limit: int = 500,
+    ) -> dict:
+        """List sender, recipients (To/Cc/Bcc) and subject of Sent messages newer than `since_uid`.
+
+        Fetches only those header fields. Pass the returned `cursor_uid` and `uid_validity` back to
+        continue incrementally; `more` is true while older-than-head messages remain. A changed
+        UIDVALIDITY restarts the scan and sets `reset`. `folder` defaults to PROTON_SENT_FOLDER.
+        """
+        return mail.list_sent_recipients(folder=folder, since_uid=since_uid, uid_validity=uid_validity, limit=limit)
+
+    @mcp.tool()
+    def wait_for_mail(folder: str = "INBOX", timeout: int = 60) -> dict:
+        """Block on IMAP IDLE until the folder changes or `timeout` seconds pass, then return.
+
+        For low-latency automations: call this, then poll. `idle_supported=false` means IDLE is not
+        available and the caller should sleep instead. The wait is capped below the operation deadline.
+        """
+        ceiling = max(1, int(settings.operation_deadline) - 15)
+        wait = min(max(int(timeout), 1), ceiling)
+        started = time.monotonic()
+        supported = mail.idle_wait(folder=folder, timeout=wait)
+        return {
+            "folder": folder,
+            "idle_supported": bool(supported),
+            "waited_seconds": round(time.monotonic() - started, 1),
+        }
 
     def _cursor_store() -> CursorStore:
         # Reload for every checkpoint operation so a watcher process or another
@@ -185,6 +256,7 @@ def build_server(
         unread: bool | None = None,
         limit: int = 50,
         advance: bool = True,
+        include_headers: bool = False,
     ) -> dict:
         """Return messages that arrived since the last poll for building triggers and automations.
 
@@ -192,7 +264,8 @@ def build_server(
         current mailbox head and returns no messages, so you only ever receive genuinely new mail.
         Pass ``advance=false`` to peek without committing; after durably recording the returned
         messages, acknowledge its checkpoint with ``ack_mailbox``. Pass a stable cursor_name to
-        track several independent triggers over the same folder.
+        track several independent triggers over the same folder. ``include_headers=true`` adds
+        ``cc`` and bulk/list header fields to each message, as in ``search_mail``.
         """
         name = cursor_name or folder
         store = _cursor_store()
@@ -206,6 +279,7 @@ def build_server(
             subject=subject,
             unread=unread,
             limit=limit,
+            include_headers=include_headers,
         )
         result["previous_cursor_uid"] = last_uid
         result["previous_uid_validity"] = uid_validity
@@ -902,6 +976,9 @@ _READ_TOOLS = frozenset(
         "folder_status",
         "search_mail",
         "search_all_mail",
+        "search_uids",
+        "list_sent_recipients",
+        "wait_for_mail",
         "read_mail",
         "read_thread",
         "get_headers",

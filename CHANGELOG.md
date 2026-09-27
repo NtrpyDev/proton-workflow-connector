@@ -2,6 +2,16 @@
 
 All notable changes to this project are recorded here. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `include_headers` on `search_mail`, `search_all_mail` and `poll_mailbox`: adds `cc` and the
+  bulk/list header fields present on each message, fetched with `BODY.PEEK[HEADER.FIELDS]`.
+- `search_uids`: UID-only search with an optional `within` existence filter.
+- `list_sent_recipients`: incremental, header-only scan of the Sent folder's recipients.
+- `wait_for_mail`: IMAP IDLE exposed as a read tool for low-latency automations.
+
 ## 1.3.0 - 2026-07-02
 
 ### Added
