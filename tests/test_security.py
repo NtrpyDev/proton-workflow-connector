@@ -108,3 +108,18 @@ def test_allowed_actions_restricts_by_category():
     assert client.read()["ok"] is True
     with pytest.raises(PermissionError, match="ALLOWED_ACTIONS"):
         client.write(message_id="1")
+
+
+def test_allow_send_false_blocks_mailto_unsubscribe():
+    # unsubscribe falls back to sending the list's mailto: unsubscribe message over SMTP.
+    class UnsubscribeClient:
+        def unsubscribe(self, **kwargs):
+            return {"unsubscribed": True, "method": "mailto"}
+
+    client = GuardedClient(
+        UnsubscribeClient(),
+        OperationGuard(Settings(allow_send=False), enforce_auth=False),
+        {"unsubscribe": OperationPolicy("mail.write", "write")},
+    )
+    with pytest.raises(PermissionError, match="sending is disabled"):
+        client.unsubscribe(message_id="1")

@@ -98,7 +98,9 @@ SIMPLELOGIN_POLICIES = {
 }
 
 
-SEND_METHODS = frozenset({"send_mail", "reply_mail", "forward_mail", "send_draft"})
+# Operations that submit mail over SMTP. ``unsubscribe`` falls back to mailing the list's
+# ``mailto:`` unsubscribe address, so it sends mail too.
+SEND_METHODS = frozenset({"send_mail", "reply_mail", "forward_mail", "send_draft", "unsubscribe"})
 
 
 class OperationGuard:
