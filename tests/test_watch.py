@@ -171,8 +171,11 @@ class FakeIMAP:
                 return FakeIMAP.search_response
             return "OK", [FakeIMAP.search_uids]
         if command == "FETCH":
-            uid = args[0]
-            return "OK", [(f"1 (UID {uid} FLAGS (\\Seen))".encode(), header_bytes(uid))]
+            data: list = []
+            for index, uid in enumerate(str(args[0]).split(","), 1):
+                raw = header_bytes(uid)
+                data.append((f"{index} (UID {uid} FLAGS (\\Seen) RFC822.SIZE {len(raw)})".encode(), raw))
+            return "OK", data
         raise AssertionError(f"unexpected UID command {command}")
 
 

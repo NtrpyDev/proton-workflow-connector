@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import html as html_module
 import imaplib
 import ipaddress
 import re
+import select
+import socket
 import ssl
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -15,6 +18,7 @@ from email.message import Message
 from email.parser import BytesParser
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from .config import Settings
 from .html_sanitize import sanitize_html
@@ -49,8 +53,91 @@ CLASSIFICATION_HEADER_FIELDS = (
     "X-SIMPLELOGIN-TYPE",
     "X-SIMPLELOGIN-ORIGINAL-LIST-UNSUBSCRIBE",
     "X-SIMPLELOGIN-ORIGINAL-LIST-UNSUBSCRIBE-POST",
+    "DELIVERED-TO",
+    "X-SIMPLELOGIN-ENVELOPE-FROM",
+    "X-ORIGINAL-TO",
 )
 MAX_CLASSIFICATION_HEADER_CHARS = 200
+BATCH_FETCH_CHUNK_SIZE = 100
+
+
+def _can_raw_idle(conn: Any) -> bool:
+    caps = getattr(conn, "capabilities", None)
+    if not caps or "IDLE" not in {str(cap).upper() for cap in caps}:
+        return False
+    sock = getattr(conn, "sock", None)
+    return (
+        sock is not None
+        and callable(getattr(conn, "_new_tag", None))
+        and callable(getattr(conn, "send", None))
+        and callable(getattr(conn, "readline", None))
+    )
+
+
+def _has_buffered_imap_data(conn: Any, sock: Any) -> bool:
+    readbuf = getattr(conn, "_readbuf", None)
+    if readbuf and any(readbuf):
+        return True
+    if hasattr(sock, "pending") and sock.pending() > 0:
+        return True
+    file_obj = conn.__dict__.get("file") or getattr(conn, "_file", None)
+    if (
+        file_obj is not None
+        and hasattr(file_obj, "peek")
+        and hasattr(sock, "gettimeout")
+        and hasattr(sock, "setblocking")
+    ):
+        orig_timeout = sock.gettimeout()
+        try:
+            sock.setblocking(False)
+            return bool(file_obj.peek(1))
+        except (BlockingIOError, ssl.SSLWantReadError):
+            return False
+        finally:
+            sock.settimeout(orig_timeout)
+    return False
+
+
+def _raw_idle_wait(conn: Any, *, timeout: float) -> bool:
+    """RFC 2177 raw IDLE fallback for Python 3.11-3.13 where imaplib.IMAP4 lacks .idle()."""
+    raw_tag = conn._new_tag()
+    tag = raw_tag if isinstance(raw_tag, bytes) else str(raw_tag).encode("ascii")
+    conn.send(tag + b" IDLE\r\n")
+    saw_untagged = False
+    while True:
+        line = conn.readline()
+        if not line:
+            raise imaplib.IMAP4.abort("EOF waiting for IMAP IDLE continuation")
+        if line.startswith(b"+"):
+            break
+        if line.startswith(tag + b" "):
+            return False
+        if line.startswith(b"*"):
+            saw_untagged = True
+
+    sock = conn.sock
+    deadline = time.monotonic() + max(timeout, 0.05)
+    try:
+        while not saw_untagged:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not _has_buffered_imap_data(conn, sock):
+                readable, _, _ = select.select([sock], [], [], remaining)
+                if not readable:
+                    break
+            line = conn.readline()
+            if not line:
+                raise imaplib.IMAP4.abort("EOF during IMAP IDLE")
+            if line.startswith(b"*"):
+                saw_untagged = True
+    finally:
+        conn.send(b"DONE\r\n")
+        for _ in range(256):
+            done_line = conn.readline()
+            if not done_line or done_line.startswith(tag + b" "):
+                break
+    return True
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -230,11 +317,44 @@ class BridgeMailClient:
         )
         with self._imap() as conn:
             self._select(conn, folder, readonly=True)
-            status, data = conn.uid("SEARCH", None, *criteria)
-            _require_ok(status, data)
+            try:
+                status, data = conn.uid("SEARCH", None, *criteria)
+                _require_ok(status, data)
+            except Exception as exc:
+                if _is_missing_message_error(exc):
+                    return []
+                raise
             uids = _split_uid_data(data)
             selected = uids[-max(limit, 0) :] if limit else uids
-            return [self._summary_dict(conn, uid, include_headers=include_headers) for uid in reversed(selected)]
+            return self._fetch_summaries_batch(conn, list(reversed(selected)), include_headers=include_headers)
+
+    def _folder_priority(self, name: str, flags: Sequence[str]) -> tuple[str, tuple[int, str, str]]:
+        lower = name.casefold()
+        flag_set = {flag.casefold() for flag in flags}
+        labels_prefix = f"{self.settings.labels_folder.casefold()}/"
+        if "\\all" in flag_set or lower == "all mail":
+            category, rank = "all_mail", 10
+        elif lower == "starred" or "\\flagged" in flag_set:
+            category, rank = "label", 9
+        elif lower.startswith(labels_prefix):
+            category, rank = "label", 8
+        elif lower == self.settings.spam_folder.casefold() or "\\junk" in flag_set:
+            category, rank = "trash_spam", 7
+        elif lower == self.settings.trash_folder.casefold() or "\\trash" in flag_set:
+            category, rank = "trash_spam", 6
+        elif lower == "inbox":
+            category, rank = "exclusive", 0
+        elif lower.startswith("folders/"):
+            category, rank = "exclusive", 1
+        elif lower == self.settings.archive_folder.casefold() or "\\archive" in flag_set:
+            category, rank = "exclusive", 2
+        elif lower == self.settings.sent_folder.casefold() or "\\sent" in flag_set:
+            category, rank = "exclusive", 3
+        elif lower == self.settings.drafts_folder.casefold() or "\\drafts" in flag_set:
+            category, rank = "exclusive", 4
+        else:
+            category, rank = "exclusive", 5
+        return category, (rank, lower, name)
 
     def search_all_mail(
         self,
@@ -253,15 +373,36 @@ class BridgeMailClient:
         folders: Sequence[str] | None = None,
         limit: int = 50,
         include_headers: bool = False,
+        include_trash_spam: bool = False,
+        include_labels: bool = False,
+        include_all_mail: bool = False,
     ) -> dict[str, Any]:
         if limit < 0 or limit > self.settings.search_all_limit:
             raise ValueError(f"limit must be between 0 and {self.settings.search_all_limit}")
         available = self.list_folders()
-        selectable = [item["name"] for item in available if "\\Noselect" not in item["flags"]]
-        targets = list(folders) if folders is not None else selectable
-        unknown = [folder for folder in targets if folder not in selectable]
-        if unknown:
-            raise ValueError(f"Unknown or non-selectable folders: {', '.join(unknown)}")
+        selectable_flags = {item["name"]: item["flags"] for item in available if "\\Noselect" not in item["flags"]}
+        if folders is not None:
+            requested = list(dict.fromkeys(folders))
+            unknown = [folder for folder in requested if folder not in selectable_flags]
+            if unknown:
+                raise ValueError(f"Unknown or non-selectable folders: {', '.join(unknown)}")
+            targets = sorted(
+                requested,
+                key=lambda folder: self._folder_priority(folder, selectable_flags[folder])[1],
+            )
+        else:
+            candidates: list[tuple[tuple[int, str, str], str]] = []
+            for folder, flags in selectable_flags.items():
+                category, sort_key = self._folder_priority(folder, flags)
+                if category == "trash_spam" and not include_trash_spam:
+                    continue
+                if category == "label" and not include_labels:
+                    continue
+                if category == "all_mail" and not include_all_mail:
+                    continue
+                candidates.append((sort_key, folder))
+            candidates.sort(key=lambda item: item[0])
+            targets = [folder for _, folder in candidates]
 
         messages: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
@@ -381,7 +522,7 @@ class BridgeMailClient:
                 raise
             new_uids = sorted((uid for uid in _split_uid_data(data) if int(uid) > last_uid), key=int)
             delivered = new_uids[:limit] if limit else new_uids
-            messages = [self._summary_dict(conn, uid, include_headers=include_headers) for uid in delivered]
+            messages = self._fetch_summaries_batch(conn, delivered, include_headers=include_headers)
             cursor_uid = int(delivered[-1]) if delivered else last_uid
             return {
                 "folder": folder,
@@ -490,13 +631,19 @@ class BridgeMailClient:
             batch = uids[:limit]
             if not batch:
                 return result
-            status, data = conn.uid("FETCH", ",".join(batch), "(BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT)])")
+            items = "(BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT)])"
+            status, data = conn.uid("FETCH", ",".join(batch), items)
             _require_ok(status, data)
+            records = _parse_batch_fetch_records(data)
+            raw_by_uid: dict[str, bytes] = {}
+            for uid in batch:
+                if uid in records:
+                    raw_by_uid[uid] = records[uid][0]
+                else:
+                    raw_by_uid[uid], _ = _fetch_message_data(conn, uid, items)
         messages = []
-        for item in data or []:
-            if not isinstance(item, tuple) or len(item) < 2 or not isinstance(item[1], bytes):
-                continue
-            message = BytesParser(policy=policy.compat32).parsebytes(item[1])
+        for uid in batch:
+            message = BytesParser(policy=policy.default).parsebytes(raw_by_uid[uid])
             recipients = [
                 address.lower()
                 for _name, address in getaddresses(
@@ -522,16 +669,22 @@ class BridgeMailClient:
         immediately; otherwise this returns after ``timeout`` seconds so other sources still get polled.
         """
         with self._imap() as conn:
-            if not hasattr(conn, "idle"):
+            if hasattr(conn, "idle"):
+                self._select(conn, folder, readonly=True)
+                try:
+                    with conn.idle(int(max(timeout, 1))) as idler:
+                        for _typ, _data in idler:
+                            break  # any untagged response means activity; stop waiting and let the caller poll
+                except (OSError, imaplib.IMAP4.error):
+                    return False
+                return True
+            if not _can_raw_idle(conn):
                 return False
             self._select(conn, folder, readonly=True)
             try:
-                with conn.idle(int(max(timeout, 1))) as idler:
-                    for _typ, _data in idler:
-                        break  # any untagged response means activity; stop waiting and let the caller poll
-            except (OSError, imaplib.IMAP4.error):
+                return _raw_idle_wait(conn, timeout=float(timeout))
+            except (OSError, ValueError, imaplib.IMAP4.error):
                 return False
-            return True
 
     def read_mail(
         self,
@@ -564,19 +717,25 @@ class BridgeMailClient:
 
         with self._imap() as conn:
             self._select(conn, folder, readonly=True)
-            status, data = conn.uid(
-                "SEARCH",
-                None,
-                "OR",
-                "HEADER",
-                "REFERENCES",
-                _quote_search_value(header_message_id),
-                "HEADER",
-                "IN-REPLY-TO",
-                _quote_search_value(header_message_id),
-            )
-            _require_ok(status, data)
-            uids = _split_uid_data(data)
+            try:
+                status, data = conn.uid(
+                    "SEARCH",
+                    None,
+                    "OR",
+                    "HEADER",
+                    "REFERENCES",
+                    _quote_search_value(header_message_id),
+                    "HEADER",
+                    "IN-REPLY-TO",
+                    _quote_search_value(header_message_id),
+                )
+                _require_ok(status, data)
+                uids = _split_uid_data(data)
+            except Exception as exc:
+                if _is_missing_message_error(exc):
+                    uids = []
+                else:
+                    raise
             if message_id not in uids:
                 uids.insert(0, message_id)
             messages = [
@@ -607,21 +766,44 @@ class BridgeMailClient:
             "uid": uid,
             "headers": headers,
             "authentication": _parse_authentication(message),
-            "list_unsubscribe": _parse_list_unsubscribe(message),
+            "list_unsubscribe": _parse_list_unsubscribe(
+                message, simplelogin_base_url=self.settings.simplelogin_base_url
+            ),
         }
 
-    def unsubscribe(self, *, message_id: str, folder: str = "INBOX") -> dict[str, Any]:
+    def unsubscribe(
+        self,
+        *,
+        message_id: str,
+        folder: str = "INBOX",
+        allow_simplelogin_alias_disable: bool = False,
+    ) -> dict[str, Any]:
         """Unsubscribe from a mailing list using the message's ``List-Unsubscribe`` header.
 
-        Prefers RFC 8058 one-click over HTTPS (a POST of ``List-Unsubscribe=One-Click``); otherwise
-        falls back to sending the ``mailto:`` unsubscribe from your account. HTTP (non-TLS) one-click
-        links are treated as manual and returned rather than fetched. This makes an outbound request
-        or email to an address the sender controls, so invoke it deliberately per message.
+        Prefers ``X-SimpleLogin-Original-List-Unsubscribe`` when present so unsubscribing from a
+        SimpleLogin-forwarded newsletter unsubscribes from the sender instead of disabling the alias.
+        Prefers RFC 8058 one-click over HTTPS (a POST of ``List-Unsubscribe=One-Click``) with SSRF
+        validation on the initial URL and all redirect hops; otherwise falls back to sending the
+        ``mailto:`` unsubscribe from your account.
         """
-        _, message, _ = self._load_message(message_id=message_id, folder=folder, mark_seen=False)
-        info = _parse_list_unsubscribe(message)
+        uid = _validate_uid(message_id)
+        with self._imap() as conn:
+            self._select(conn, folder, readonly=True)
+            raw, _ = _fetch_message_data(conn, uid, "(BODY.PEEK[HEADER])")
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        info = _parse_list_unsubscribe(
+            message,
+            allow_simplelogin_alias_disable=allow_simplelogin_alias_disable,
+            simplelogin_base_url=self.settings.simplelogin_base_url,
+        )
         if not info["present"] or not info["methods"]:
-            return {"unsubscribed": False, "method": None, "detail": "No List-Unsubscribe header", "options": info}
+            detail = (
+                "Message only has a SimpleLogin alias-disable List-Unsubscribe header; "
+                "pass allow_simplelogin_alias_disable=True to disable the alias"
+                if info.get("simplelogin_alias_disable_blocked")
+                else "No List-Unsubscribe header"
+            )
+            return {"unsubscribed": False, "method": None, "detail": detail, "options": info}
 
         https = next((m for m in info["methods"] if m["target"].lower().startswith("https://")), None)
         mailto = next((m for m in info["methods"] if m["type"] == "mailto"), None)
@@ -629,15 +811,37 @@ class BridgeMailClient:
         if https and info["one_click"]:
             import httpx
 
+            current_url = https["target"]
+            _validate_unsubscribe_url(current_url)
+            method = "POST"
             try:
-                with httpx.Client(timeout=self.settings.request_timeout, follow_redirects=True) as client:
-                    response = client.post(
-                        https["target"],
-                        data={"List-Unsubscribe": "One-Click"},
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    )
+                with httpx.Client(timeout=self.settings.request_timeout, follow_redirects=False) as client:
+                    response = None
+                    for _hop in range(MAX_UNSUBSCRIBE_REDIRECTS + 1):
+                        if method == "POST":
+                            response = client.post(
+                                current_url,
+                                data={"List-Unsubscribe": "One-Click"},
+                                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                            )
+                        else:
+                            response = client.get(current_url)
+                        if response.status_code not in {301, 302, 303, 307, 308}:
+                            break
+                        headers = getattr(response, "headers", None) or {}
+                        location = headers.get("Location") or headers.get("location")
+                        if not location:
+                            break
+                        next_url = urljoin(current_url, location)
+                        _validate_unsubscribe_url(next_url)
+                        if response.status_code in {301, 302, 303}:
+                            method = "GET"
+                        current_url = next_url
+                    else:
+                        raise RuntimeError("One-click unsubscribe exceeded maximum redirect hops")
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"One-click unsubscribe request failed: {redact_text(str(exc))}") from exc
+            assert response is not None
             return {
                 "unsubscribed": response.status_code < 400,
                 "method": "http-one-click",
@@ -1173,14 +1377,18 @@ class BridgeMailClient:
                 labels.append({"name": name[len(prefix) :], "mailbox": name, "flags": entry["flags"]})
         return labels
 
+    def _fetch_message_id_header(self, conn: Any, uid: str) -> str | None:
+        raw, _ = _fetch_message_data(conn, uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        return _header_text(message, "Message-ID") or None
+
     def apply_label(self, *, message_id: str, label: str, folder: str = "INBOX") -> dict[str, Any]:
         """Add a Proton label to a message by copying it into the label mailbox; it stays in ``folder``."""
         uid = _validate_uid(message_id)
         mailbox = self._label_mailbox(label)
-        _, message, _ = self._load_message(message_id=uid, folder=folder, mark_seen=False)
-        header_message_id = _header(message, "Message-ID")
         with self._imap() as conn:
             self._select(conn, folder, readonly=False)
+            header_message_id = self._fetch_message_id_header(conn, uid)
             status, data = conn.uid("COPY", uid, _mailbox_arg(mailbox))
             _require_ok(status, data)
             verified = False
@@ -1199,11 +1407,11 @@ class BridgeMailClient:
         """
         uid = _validate_uid(message_id)
         mailbox = self._label_mailbox(label)
-        _, message, _ = self._load_message(message_id=uid, folder=folder, mark_seen=False)
-        header_message_id = _header(message, "Message-ID")
-        if not header_message_id:
-            raise RuntimeError("Message cannot be unlabeled because it has no Message-ID header")
         with self._imap() as conn:
+            self._select(conn, folder, readonly=True)
+            header_message_id = self._fetch_message_id_header(conn, uid)
+            if not header_message_id:
+                raise RuntimeError("Message cannot be unlabeled because it has no Message-ID header")
             self._select(conn, mailbox, readonly=False)
             status, data = conn.uid("SEARCH", None, "HEADER", "MESSAGE-ID", _quote_search_value(header_message_id))
             _require_ok(status, data)
@@ -1259,8 +1467,9 @@ class BridgeMailClient:
             self._expunge_uid_set(uid, folder=folder)
             return {"permanently_deleted": True, "message_ids": [uid], "via_folder": folder}
 
-        _, message, _ = self._load_message(message_id=uid, folder=folder, mark_seen=False)
-        header_message_id = _header(message, "Message-ID")
+        with self._imap() as conn:
+            self._select(conn, folder, readonly=True)
+            header_message_id = self._fetch_message_id_header(conn, uid)
         if not header_message_id:
             raise RuntimeError("Message cannot be permanently deleted because it has no Message-ID header")
         try:
@@ -1409,9 +1618,15 @@ class BridgeMailClient:
     def empty_folder(self, *, folder: str, dry_run: bool = False) -> dict[str, Any]:
         with self._imap() as conn:
             self._select(conn, folder, readonly=dry_run)
-            status, data = conn.uid("SEARCH", None, "ALL")
-            _require_ok(status, data)
-            uids = _split_uid_data(data)
+            try:
+                status, data = conn.uid("SEARCH", None, "ALL")
+                _require_ok(status, data)
+                uids = _split_uid_data(data)
+            except Exception as exc:
+                if _is_missing_message_error(exc):
+                    uids = []
+                else:
+                    raise
         if dry_run:
             result = self._dry_run_effect(",".join(uids), operation="empty_folder")
             result["folder"] = folder
@@ -1674,13 +1889,15 @@ class BridgeMailClient:
         raw, data = _fetch_message_data(
             conn,
             uid,
-            "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID)] FLAGS)",
+            f"(BODY.PEEK[HEADER.FIELDS ({SUMMARY_HEADER_FIELDS})] UID FLAGS RFC822.SIZE)",
         )
         message = BytesParser(policy=policy.default).parsebytes(raw)
-        return self._summary_from_message(uid, message, _extract_flags(data))
+        return self._summary_from_message(uid, message, _extract_flags(data), size_bytes=_extract_size(data))
 
     @staticmethod
-    def _summary_from_message(uid: str, message: Message, flags: list[str]) -> MessageSummary:
+    def _summary_from_message(
+        uid: str, message: Message, flags: list[str], *, size_bytes: int | None = None
+    ) -> MessageSummary:
         return MessageSummary(
             uid=uid,
             subject=_header(message, "Subject"),
@@ -1689,20 +1906,23 @@ class BridgeMailClient:
             date=_header(message, "Date"),
             message_id=_header(message, "Message-ID"),
             flags=flags,
+            size_bytes=size_bytes,
         )
 
-    def _summary_dict(self, conn: Any, uid: str, *, include_headers: bool = False) -> dict[str, Any]:
-        """A message summary as a dict; with ``include_headers`` it adds ``cc`` and a ``headers`` map.
-
-        ``headers`` holds only the classification header fields present on the message, keyed by
-        lower-case name, each value flattened to one line and capped at 200 characters.
-        """
-        if not include_headers:
-            return asdict(self._fetch_summary(conn, uid))
-        fields = f"{SUMMARY_HEADER_FIELDS} {' '.join(CLASSIFICATION_HEADER_FIELDS)}"
-        raw, data = _fetch_message_data(conn, uid, f"(BODY.PEEK[HEADER.FIELDS ({fields})] FLAGS)")
+    def _build_summary_dict(
+        self, uid: str, raw: bytes, record_data: Any, *, include_headers: bool = False
+    ) -> dict[str, Any]:
         message = BytesParser(policy=policy.default).parsebytes(raw)
-        summary = asdict(self._summary_from_message(uid, message, _extract_flags(data)))
+        summary = asdict(
+            self._summary_from_message(
+                uid,
+                message,
+                _extract_flags(record_data),
+                size_bytes=_extract_size(record_data),
+            )
+        )
+        if not include_headers:
+            return summary
         headers: dict[str, str] = {}
         for name in CLASSIFICATION_HEADER_FIELDS[1:]:
             value = _header_text(message, name)
@@ -1711,6 +1931,41 @@ class BridgeMailClient:
         summary["cc"] = _header_text(message, "Cc")
         summary["headers"] = headers
         return summary
+
+    def _summary_dict(self, conn: Any, uid: str, *, include_headers: bool = False) -> dict[str, Any]:
+        """A message summary as a dict; with ``include_headers`` it adds ``cc`` and a ``headers`` map.
+
+        ``headers`` holds only the classification header fields present on the message, keyed by
+        lower-case name, each value flattened to one line and capped at 200 characters.
+        """
+        results = self._fetch_summaries_batch(conn, [uid], include_headers=include_headers)
+        return results[0]
+
+    def _fetch_summaries_batch(
+        self, conn: Any, uids: Sequence[str], *, include_headers: bool = False
+    ) -> list[dict[str, Any]]:
+        if not uids:
+            return []
+        fields = (
+            f"{SUMMARY_HEADER_FIELDS} {' '.join(CLASSIFICATION_HEADER_FIELDS)}"
+            if include_headers
+            else SUMMARY_HEADER_FIELDS
+        )
+        items = f"(BODY.PEEK[HEADER.FIELDS ({fields})] UID FLAGS RFC822.SIZE)"
+        ordered_unique = sorted({uid for uid in uids}, key=int)
+        by_uid: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(ordered_unique), BATCH_FETCH_CHUNK_SIZE):
+            chunk = ordered_unique[start : start + BATCH_FETCH_CHUNK_SIZE]
+            status, data = conn.uid("FETCH", ",".join(chunk), items)
+            _require_ok(status, data)
+            records = _parse_batch_fetch_records(data)
+            for uid in chunk:
+                if uid in records:
+                    raw, record_data = records[uid]
+                else:
+                    raw, record_data = _fetch_message_data(conn, uid, items)
+                by_uid[uid] = self._build_summary_dict(uid, raw, record_data, include_headers=include_headers)
+        return [by_uid[uid] for uid in uids]
 
     def _message_to_dict(
         self,
@@ -1748,6 +2003,39 @@ class BridgeMailClient:
         return {"name": name, "flags": flags, "raw": text}
 
 
+_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_IMAP_MONTH_LOOKUP = {month.lower(): idx for idx, month in enumerate(_IMAP_MONTHS, start=1)}
+_ISO_DATE_RE = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})\Z")
+_IMAP_DATE_RE = re.compile(r"\A(\d{1,2})-([A-Za-z]{3})-(\d{4})\Z")
+
+
+def _normalize_imap_date(value: str, field_name: str) -> str:
+    """Validate and normalize an ISO-8601 (YYYY-MM-DD) or IMAP (DD-Mon-YYYY) date."""
+    raw = str(value).strip()
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{field_name} must be YYYY-MM-DD or DD-Mon-YYYY (got {value!r})")
+    iso_match = _ISO_DATE_RE.match(raw)
+    if iso_match:
+        year, month, day = (int(part) for part in iso_match.groups())
+        try:
+            dt = datetime.date(year, month, day)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be YYYY-MM-DD or DD-Mon-YYYY (got {value!r})") from exc
+        return f"{dt.day:02d}-{_IMAP_MONTHS[dt.month - 1]}-{dt.year:04d}"
+    imap_match = _IMAP_DATE_RE.match(raw)
+    if imap_match:
+        day_s, month_s, year_s = imap_match.groups()
+        month_num = _IMAP_MONTH_LOOKUP.get(month_s.lower())
+        if month_num is None:
+            raise ValueError(f"{field_name} must be YYYY-MM-DD or DD-Mon-YYYY (got {value!r})")
+        try:
+            dt = datetime.date(int(year_s), month_num, int(day_s))
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be YYYY-MM-DD or DD-Mon-YYYY (got {value!r})") from exc
+        return f"{dt.day:02d}-{_IMAP_MONTHS[dt.month - 1]}-{dt.year:04d}"
+    raise ValueError(f"{field_name} must be YYYY-MM-DD or DD-Mon-YYYY (got {value!r})")
+
+
 def build_search_criteria(
     *,
     query: str | None = None,
@@ -1772,9 +2060,9 @@ def build_search_criteria(
     if subject:
         criteria.extend(["SUBJECT", _quote_search_value(subject)])
     if since:
-        criteria.extend(["SINCE", since])
+        criteria.extend(["SINCE", _normalize_imap_date(since, "since")])
     if before:
-        criteria.extend(["BEFORE", before])
+        criteria.extend(["BEFORE", _normalize_imap_date(before, "before")])
     if unread is True:
         criteria.append("UNSEEN")
     elif unread is False:
@@ -1923,13 +2211,52 @@ def _fetch_message_data(conn: Any, uid: str, items: str, *, attempts: int = 3, d
     )
 
 
+def _imap_meta_bytes(data: Any) -> bytes:
+    """Collect IMAP untagged response metadata bytes while excluding literal message payloads."""
+    parts: list[bytes] = []
+    for item in data or []:
+        if isinstance(item, tuple):
+            if item and isinstance(item[0], bytes):
+                parts.append(item[0])
+        elif isinstance(item, bytes):
+            parts.append(item)
+    return b" ".join(parts)
+
+
+def _extract_uid(data: Any) -> str | None:
+    meta = _imap_meta_bytes(data)
+    match = re.search(rb"\bUID\s+(\d+)(?![,\d])", meta, flags=re.IGNORECASE)
+    return match.group(1).decode("ascii") if match else None
+
+
+def _extract_size(data: Any) -> int | None:
+    meta = _imap_meta_bytes(data)
+    match = re.search(rb"\bRFC822\.SIZE\s+(\d+)\b", meta, flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _parse_batch_fetch_records(data: Any) -> dict[str, tuple[bytes, list[Any]]]:
+    """Group untagged IMAP FETCH responses by explicit UID, ignoring empty literals."""
+    records: dict[str, tuple[bytes, list[Any]]] = {}
+    entries = list(data or [])
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        if isinstance(entry, tuple) and len(entry) >= 2 and isinstance(entry[1], bytes):
+            record_parts: list[Any] = [entry]
+            if index + 1 < len(entries) and isinstance(entries[index + 1], bytes):
+                if not re.match(rb"^\d+\s+\(", entries[index + 1].strip()):
+                    record_parts.append(entries[index + 1])
+                    index += 1
+            uid = _extract_uid(record_parts)
+            if uid is not None and entry[1]:
+                records[uid] = (entry[1], record_parts)
+        index += 1
+    return records
+
+
 def _extract_flags(data: Any) -> list[str]:
-    joined = b" ".join(
-        part
-        for item in data or []
-        for part in (item if isinstance(item, tuple) else (item,))
-        if isinstance(part, bytes)
-    )
+    joined = _imap_meta_bytes(data)
     match = re.search(rb"FLAGS \(([^)]*)\)", joined)
     if not match:
         return []
@@ -1975,11 +2302,11 @@ def _parse_authentication(message: Message) -> dict[str, Any]:
     return result
 
 
-def _parse_list_unsubscribe(message: Message) -> dict[str, Any]:
-    """Parse the List-Unsubscribe / List-Unsubscribe-Post headers into structured options."""
-    raw = _header(message, "List-Unsubscribe")
-    if not raw:
-        return {"present": False, "one_click": False, "methods": []}
+MAX_UNSUBSCRIBE_REDIRECTS = 5
+_SIMPLELOGIN_UNSUB_DOMAINS = ("simplelogin.co", "simplelogin.io")
+
+
+def _extract_unsubscribe_methods(raw: str) -> list[dict[str, str]]:
     methods: list[dict[str, str]] = []
     for target in re.findall(r"<([^>]+)>", raw):
         target = target.strip()
@@ -1987,8 +2314,119 @@ def _parse_list_unsubscribe(message: Message) -> dict[str, Any]:
             methods.append({"type": "mailto", "target": target})
         elif target.lower().startswith("http"):
             methods.append({"type": "http", "target": target})
+    return methods
+
+
+def _target_domain(target: str) -> str:
+    lowered = target.strip().casefold()
+    if lowered.startswith("mailto:"):
+        address = lowered[len("mailto:") :].partition("?")[0]
+        return address.rpartition("@")[2].strip()
+    return (urlsplit(lowered).hostname or "").strip().rstrip(".")
+
+
+def _is_simplelogin_alias_disable(
+    methods: Sequence[dict[str, str]], *, simplelogin_base_url: str | None = None
+) -> bool:
+    extra_domains: set[str] = set()
+    if simplelogin_base_url:
+        sl_host = (urlsplit(simplelogin_base_url).hostname or "").strip().rstrip(".").casefold()
+        if sl_host:
+            extra_domains.add(sl_host)
+            parts = sl_host.split(".")
+            if len(parts) >= 2:
+                extra_domains.add(".".join(parts[-2:]))
+    known_domains = set(_SIMPLELOGIN_UNSUB_DOMAINS) | extra_domains
+    for entry in methods:
+        domain = _target_domain(entry["target"])
+        if not domain:
+            continue
+        if any(domain == sl_dom or domain.endswith(f".{sl_dom}") for sl_dom in known_domains):
+            return True
+    return False
+
+
+def _parse_list_unsubscribe(
+    message: Message,
+    *,
+    allow_simplelogin_alias_disable: bool = False,
+    simplelogin_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Parse List-Unsubscribe headers, preferring X-SimpleLogin-Original-List-Unsubscribe when present."""
+    original_raw = _header(message, "X-SimpleLogin-Original-List-Unsubscribe")
+    if original_raw:
+        methods = _extract_unsubscribe_methods(original_raw)
+        if methods:
+            original_post = _header(message, "X-SimpleLogin-Original-List-Unsubscribe-POST") or ""
+            return {"present": True, "one_click": "one-click" in original_post.lower(), "methods": methods}
+
+    raw = _header(message, "List-Unsubscribe")
+    if not raw:
+        return {"present": False, "one_click": False, "methods": []}
+    methods = _extract_unsubscribe_methods(raw)
+    if (
+        _is_simplelogin_alias_disable(methods, simplelogin_base_url=simplelogin_base_url)
+        and not allow_simplelogin_alias_disable
+    ):
+        return {
+            "present": False,
+            "one_click": False,
+            "methods": [],
+            "simplelogin_alias_disable_blocked": True,
+        }
     post = _header(message, "List-Unsubscribe-Post") or ""
     return {"present": True, "one_click": "one-click" in post.lower(), "methods": methods}
+
+
+def _is_disallowed_ssrf_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            candidates.append(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            candidates.append(addr.sixtofour)
+    for ip in candidates:
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return True
+    return False
+
+
+def _validate_unsubscribe_url(url: str) -> None:
+    """Reject non-HTTPS URLs and any target resolving to private, loopback, link-local, or metadata IPs."""
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("One-click unsubscribe URL must be an absolute HTTPS URL")
+    if parsed.username or parsed.password:
+        raise ValueError("One-click unsubscribe URL must not include credentials")
+    host = parsed.hostname.strip().rstrip(".").casefold()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"One-click unsubscribe blocked unsafe loopback host: {host!r}")
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    try:
+        addresses.append(ipaddress.ip_address(host))
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise RuntimeError(f"Could not resolve one-click unsubscribe host {host!r}: {exc}") from exc
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and sockaddr[0]:
+                ip_text = str(sockaddr[0]).split("%", 1)[0]
+                addresses.append(ipaddress.ip_address(ip_text))
+    if not addresses:
+        raise RuntimeError(f"One-click unsubscribe host {host!r} resolved to no IP addresses")
+    for addr in addresses:
+        if _is_disallowed_ssrf_ip(addr):
+            raise ValueError(f"One-click unsubscribe blocked non-public IP address for host {host!r}")
 
 
 def _parse_mailto(value: str) -> tuple[str, str | None]:

@@ -1,6 +1,6 @@
 # Tool reference
 
-This connector exposes 68 MCP tools: 53 for Proton Mail through Bridge, 14 for SimpleLogin, and one status tool.
+This connector exposes 72 MCP tools: 57 for Proton Mail through Bridge, 14 for SimpleLogin, and one status tool.
 
 ## Folders
 
@@ -14,9 +14,9 @@ This connector exposes 68 MCP tools: 53 for Proton Mail through Bridge, 14 for S
 
 ## Search and reading
 
-- `search_mail`: Search one folder by text, addresses, subject, date, read status, or star.
-- `search_all_mail`: Search every selectable folder and remove duplicate Message-IDs.
-- `search_uids`: Return only the matching UIDs, oldest first, without fetching message data. `within` limits the answer to given UIDs (an existence check).
+- `search_mail`: Search one folder by text, addresses, subject, date (`since`/`before` in `YYYY-MM-DD` or `DD-Mon-YYYY`), read status, or star. Summaries include `size_bytes` (`RFC822.SIZE`).
+- `search_all_mail`: Search writable exclusive folders in deterministic priority order (`INBOX`, `Folders/*`, `Archive`, `Sent`, `Drafts`) and remove duplicate `Message-ID`s. Excludes `Trash`/`Spam` (`include_trash_spam=true`), `Labels/*`/`Starred` (`include_labels=true`), and read-only `All Mail` (`include_all_mail=true`) by default so writable messages are not misattributed to virtual folders.
+- `search_uids`: Return only the matching UIDs, oldest first, without fetching message data. `since`/`before` accept `YYYY-MM-DD` or `DD-Mon-YYYY`. `within` limits the answer to given UIDs (an existence check).
 - `list_sent_recipients`: Return sender, recipients (To/Cc/Bcc) and subject of Sent messages after a UID cursor, fetching only those header fields. Pass back `cursor_uid` and `uid_validity` to continue incrementally.
 - `read_mail`: Read one UID with an optional body limit and read-state update.
 - `read_thread`: Find messages linked by `Message-ID`, `References`, and `In-Reply-To`.
@@ -28,8 +28,9 @@ This connector exposes 68 MCP tools: 53 for Proton Mail through Bridge, 14 for S
 The best-effort `has_attachment` filter matches `multipart/mixed`.
 `search_mail`, `search_all_mail` and `poll_mailbox` accept `include_headers=true`, which adds `cc` and a
 `headers` map of the bulk/list header fields present on each message (List-Unsubscribe,
-List-Unsubscribe-Post, List-Id, Precedence, Auto-Submitted, Feedback-ID and common ESP headers,
-SimpleLogin's original List-Unsubscribe), each capped at 200 characters. Bodies are not downloaded.
+List-Unsubscribe-Post, List-Id, Precedence, Auto-Submitted, Delivered-To, X-Original-To, Feedback-ID,
+common ESP headers, and SimpleLogin envelope/original List-Unsubscribe headers), each capped at
+200 characters. Bodies are not downloaded.
 
 Search summaries and `read_mail` results include `content_trust: "untrusted"`. Message subjects,
 headers, and bodies come from email senders and can contain attacker-controlled instructions. Agents
@@ -76,7 +77,7 @@ HTML is fully controlled by you and should be sent unchanged.
 - `star_message` and `unstar_message`: Change the IMAP Flagged flag.
 - `move_message` and `copy_message`: Move or copy one UID.
 - `list_labels`, `apply_label`, and `remove_label`: List Proton labels and add/remove them. Labels are additive; labelling does not move the message out of its folder. `Starred` is managed through the star tools.
-- `unsubscribe`: Unsubscribe from a mailing list via its `List-Unsubscribe` header (RFC 8058 one-click over HTTPS, or a `mailto:` sent from your account). Makes an outbound request/email to a sender-controlled address, so use it deliberately.
+- `unsubscribe`: Unsubscribe from a mailing list via its `List-Unsubscribe` header (RFC 8058 one-click over HTTPS with SSRF checks across redirects, or a `mailto:` sent from your account). Prefers `X-SimpleLogin-Original-List-Unsubscribe` on SimpleLogin forwards and blocks disabling a SimpleLogin alias unless `allow_simplelogin_alias_disable=true`. Makes an outbound request/email to a sender-controlled address, so use it deliberately.
 - `archive_message` and `trash_message`: Move one UID to the configured folder.
 - `mark_spam` and `mark_not_spam`: Move mail into or out of Spam.
 - `restore_message`: Move one UID from Trash or another folder.

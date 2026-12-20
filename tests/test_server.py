@@ -205,6 +205,8 @@ def test_hosted_oauth_rejects_insecure_issuer_and_jwks(overrides):
 
 
 def test_hosted_server_configures_oauth_and_transport_security():
+    import warnings
+
     settings = Settings(
         http_allowed_hosts=("mail.example.com",),
         http_allowed_origins=("https://client.example.com",),
@@ -213,8 +215,13 @@ def test_hosted_server_configures_oauth_and_transport_security():
         oauth_resource_server_url="https://mail.example.com/mcp",
     )
 
-    server = build_server(settings=settings, host="127.0.0.1", port=8765, enable_http_auth=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        server = build_server(settings=settings, host="127.0.0.1", port=8765, enable_http_auth=True)
 
+    deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert deprecations == []
+    assert server.settings.auth.validate_token_resource is False
     assert server.settings.auth.issuer_url.unicode_string() == "https://issuer.example.com/"
     assert server.settings.transport_security.allowed_hosts == ["mail.example.com"]
     assert server.settings.transport_security.allowed_origins == ["https://client.example.com"]
@@ -602,6 +609,10 @@ class SorterSupportClient:
         self.calls.append(("search_mail", kwargs))
         return []
 
+    def search_all_mail(self, **kwargs):
+        self.calls.append(("search_all_mail", kwargs))
+        return {"messages": [], "folders_searched": [], "folders_failed": []}
+
 
 def test_wait_for_mail_idles_and_caps_timeout_below_the_deadline():
     client = SorterSupportClient()
@@ -642,6 +653,17 @@ def test_sorter_support_tools_forward_arguments():
     )
     assert client.calls[2][1]["include_headers"] is True
 
+    asyncio.run(
+        server.call_tool(
+            "search_all_mail",
+            {"include_trash_spam": True, "include_labels": True, "include_all_mail": True, "limit": 5},
+        )
+    )
+    assert client.calls[3][0] == "search_all_mail"
+    assert client.calls[3][1]["include_trash_spam"] is True
+    assert client.calls[3][1]["include_labels"] is True
+    assert client.calls[3][1]["include_all_mail"] is True
+
 
 def test_sorter_support_tools_are_read_only_and_survive_read_only_mode():
     async def annotations():
@@ -652,3 +674,50 @@ def test_sorter_support_tools_are_read_only_and_survive_read_only_mode():
     for name in ("search_uids", "list_sent_recipients", "wait_for_mail"):
         assert ann[name].readOnlyHint is True
         assert name in listed
+
+
+def test_read_only_mode_refuses_hidden_tool_even_with_dry_run_true():
+    server = build_server(settings=Settings(read_only=True))
+
+    with pytest.raises(PermissionError, match="PROTON_MCP_READ_ONLY"):
+        asyncio.run(
+            server.call_tool(
+                "send_mail",
+                {"to": ["x@example.com"], "subject": "x", "text": "x", "dry_run": True},
+            )
+        )
+
+
+def test_live_acceptance_and_docs_stay_in_sync_with_registered_tools():
+    import ast
+    from pathlib import Path
+
+    from proton_mail_mcp.security import MAIL_TOOL_OPERATIONS, SIMPLELOGIN_TOOL_OPERATIONS, all_tool_names
+
+    repo_root = Path(__file__).resolve().parents[1]
+    harness_src = (repo_root / "scripts" / "live_acceptance.py").read_text()
+    harness_tree = ast.parse(harness_src)
+    suite_tools = None
+    for node in harness_tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "SUITE_TOOLS":
+                    suite_tools = ast.literal_eval(node.value)
+    assert suite_tools is not None
+    assert (suite_tools["bridge"] | suite_tools["simplelogin"]) == all_tool_names()
+    assert '.get("unread")' not in harness_src
+
+    lan_src = (repo_root / "scripts" / "lan_transport_check.py").read_text()
+    assert f"EXPECTED_TOOLS = {len(all_tool_names())}" in lan_src
+
+    total = len(all_tool_names())
+    mail_count = len(MAIL_TOOL_OPERATIONS) - 1  # excluding server_status
+    sl_count = len(SIMPLELOGIN_TOOL_OPERATIONS)
+    tools_doc = (repo_root / "docs" / "TOOLS.md").read_text()
+    readme_doc = (repo_root / "README.md").read_text()
+    assert f"exposes {total} MCP tools: {mail_count} for Proton Mail" in tools_doc
+    assert f"{sl_count} for SimpleLogin" in tools_doc
+    assert f"{mail_count} Proton Mail tools" in readme_doc
+    assert f"{sl_count} SimpleLogin tools" in readme_doc
+    assert f"exposes {total} tools in total" in readme_doc
+    assert f"All {total} MCP tools" in readme_doc

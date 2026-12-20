@@ -12,6 +12,7 @@ guarantees against hostile input should layer a dedicated sanitizer (e.g. nh3) o
 
 from __future__ import annotations
 
+import html as html_module
 import re
 
 # Elements whose entire contents are removed (not just the tag).
@@ -28,13 +29,24 @@ _OPEN_BLOCK_RE = re.compile(r"<\s*(" + "|".join(_BLOCK_ELEMENTS + _DROP_TAGS) + 
 _CLOSE_BLOCK_RE = re.compile(r"<\s*/\s*(" + "|".join(_BLOCK_ELEMENTS) + r")\s*>", re.IGNORECASE)
 # Inline event handlers: on...="..."/'...'/unquoted.
 _EVENT_ATTR_RE = re.compile(r"""\son[a-zA-Z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
-# Dangerous URI schemes inside href/src/action/etc. (with optional whitespace/entities before the colon).
-_DANGEROUS_URI_RE = re.compile(
-    r"""(\b(?:href|src|action|formaction|background|xlink:href)\s*=\s*)("|')?\s*(?:javascript|vbscript|data)\s*:[^"'>\s]*""",
+# URI-bearing attributes inspected after HTML-entity decoding.
+_URI_ATTR_RE = re.compile(
+    r"""(\b(?:href|src|action|formaction|background|xlink:href)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""",
     re.IGNORECASE,
 )
+_STYLE_ATTR_RE = re.compile(
+    r"""(\bstyle\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""",
+    re.IGNORECASE,
+)
+_DANGEROUS_SCHEMES = ("javascript:", "vbscript:", "data:")
 # CSS expression()/javascript: inside style attributes or blocks.
-_CSS_ACTIVE_RE = re.compile(r"(expression\s*\(|javascript\s*:)", re.IGNORECASE)
+_CSS_ACTIVE_RE = re.compile(r"(expression\s*\(|(?:javascript|vbscript)\s*:)", re.IGNORECASE)
+
+
+def _is_dangerous_uri(value: str) -> bool:
+    unescaped = html_module.unescape(value)
+    compact = re.sub(r"[\x00-\x20]+", "", unescaped).casefold()
+    return compact.startswith(_DANGEROUS_SCHEMES)
 
 
 def sanitize_html(html: str) -> tuple[str, bool]:
@@ -48,17 +60,47 @@ def sanitize_html(html: str) -> tuple[str, bool]:
     cleaned = html
     active = False
 
-    def _drop(pattern: re.Pattern[str], replacement: str, text: str) -> str:
+    def _drop(pattern: re.Pattern[str], replacement, text: str) -> str:
         nonlocal active
         new = pattern.sub(replacement, text)
         if new != text:
             active = True
         return new
 
+    def _sanitize_uri_attr(match: re.Match[str]) -> str:
+        nonlocal active
+        prefix = match.group(1)
+        if match.group(2) is not None:
+            quote, raw_value = '"', match.group(2)
+        elif match.group(3) is not None:
+            quote, raw_value = "'", match.group(3)
+        else:
+            quote, raw_value = "", match.group(4) or ""
+        if _is_dangerous_uri(raw_value):
+            active = True
+            return f"{prefix}{quote}#{quote}"
+        return match.group(0)
+
+    def _sanitize_style_attr(match: re.Match[str]) -> str:
+        nonlocal active
+        prefix = match.group(1)
+        if match.group(2) is not None:
+            quote, raw_value = '"', match.group(2)
+        elif match.group(3) is not None:
+            quote, raw_value = "'", match.group(3)
+        else:
+            quote, raw_value = "", match.group(4) or ""
+        unescaped = re.sub(r"[\x00-\x1f]+", "", html_module.unescape(raw_value))
+        if _CSS_ACTIVE_RE.search(unescaped):
+            active = True
+            return f"{prefix}{quote}{quote}" if quote else f'{prefix}""'
+        return match.group(0)
+
     cleaned = _drop(_BLOCK_RE, "", cleaned)
     cleaned = _drop(_OPEN_BLOCK_RE, "", cleaned)
     cleaned = _drop(_CLOSE_BLOCK_RE, "", cleaned)
     cleaned = _drop(_EVENT_ATTR_RE, "", cleaned)
-    cleaned = _drop(_DANGEROUS_URI_RE, lambda m: f"{m.group(1)}{m.group(2) or ''}#", cleaned)
+    cleaned = _URI_ATTR_RE.sub(_sanitize_uri_attr, cleaned)
+    cleaned = _STYLE_ATTR_RE.sub(_sanitize_style_attr, cleaned)
     cleaned = _drop(_CSS_ACTIVE_RE, "", cleaned)
     return cleaned, active

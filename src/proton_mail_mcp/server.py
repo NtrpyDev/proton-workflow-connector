@@ -117,10 +117,12 @@ def build_server(
     ) -> list[dict]:
         """Search mail by IMAP criteria and return message summaries with numeric UIDs.
 
+        `since`/`before` accept ISO-8601 (`YYYY-MM-DD`) or IMAP (`DD-Mon-YYYY`).
         `larger`/`smaller` filter by message size in bytes. `has_attachment` is a best-effort filter
         (matches multipart/mixed), so it catches most attachments but is not exhaustive.
         `include_headers=true` adds `cc` and a `headers` map of bulk/list header fields
-        (List-Unsubscribe, List-Id, Precedence, Auto-Submitted, ESP feedback headers) to each summary.
+        (List-Unsubscribe, List-Id, Precedence, Auto-Submitted, Delivered-To, X-Original-To,
+        SimpleLogin and ESP feedback headers) to each summary.
         """
         return mail.search_mail(
             folder=folder,
@@ -155,11 +157,18 @@ def build_server(
         folders: list[str] | None = None,
         limit: int = 50,
         include_headers: bool = False,
+        include_trash_spam: bool = False,
+        include_labels: bool = False,
+        include_all_mail: bool = False,
     ) -> dict:
-        """Search all selectable folders and deduplicate results by Message-ID.
+        """Search writable exclusive folders in deterministic priority order and deduplicate by Message-ID.
 
-        `larger`/`smaller` filter by size in bytes; `has_attachment` is a best-effort multipart/mixed filter.
-        `include_headers=true` adds `cc` and bulk/list header fields as in `search_mail`.
+        By default searches `INBOX`, `Folders/*`, `Archive`, `Sent`, and `Drafts` while excluding
+        `Trash`/`Spam` (`include_trash_spam=true`), `Labels/*`/`Starred` (`include_labels=true`), and
+        read-only `All Mail` (`include_all_mail=true`), so writable messages keep their owning folder.
+        `since`/`before` accept `YYYY-MM-DD` or `DD-Mon-YYYY`. `larger`/`smaller` filter by size in bytes;
+        `has_attachment` is a best-effort multipart/mixed filter; `include_headers=true` adds `cc` and
+        classification header fields as in `search_mail`.
         """
         return mail.search_all_mail(
             query=query,
@@ -176,6 +185,9 @@ def build_server(
             folders=folders,
             limit=limit,
             include_headers=include_headers,
+            include_trash_spam=include_trash_spam,
+            include_labels=include_labels,
+            include_all_mail=include_all_mail,
         )
 
     @mcp.tool()
@@ -193,8 +205,9 @@ def build_server(
     ) -> dict:
         """Return only the numeric UIDs matching IMAP criteria (oldest first), fetching no message data.
 
-        Cheap enough for retention sweeps and existence checks: `within` restricts the answer to the
-        given UIDs, so it reports which of them are still in the folder. `limit=0` returns all.
+        `since`/`before` accept `YYYY-MM-DD` or `DD-Mon-YYYY`. Cheap enough for retention sweeps and
+        existence checks: `within` restricts the answer to the given UIDs, so it reports which of them
+        are still in the folder. `limit=0` returns all.
         """
         return mail.search_uids(
             folder=folder,
@@ -684,10 +697,21 @@ def build_server(
         return mail.remove_label(message_id=message_id, label=label, folder=folder)
 
     @mcp.tool()
-    def unsubscribe(message_id: str, folder: str = "INBOX") -> dict:
+    def unsubscribe(
+        message_id: str,
+        folder: str = "INBOX",
+        allow_simplelogin_alias_disable: bool = False,
+    ) -> dict:
         """Unsubscribe from a mailing list via its List-Unsubscribe header (one-click HTTPS or mailto).
-        Makes an outbound request or email to an address the sender controls, so use it deliberately."""
-        return mail.unsubscribe(message_id=message_id, folder=folder)
+
+        Prefers X-SimpleLogin-Original-List-Unsubscribe on SimpleLogin-forwarded mail and blocks
+        disabling a SimpleLogin alias unless allow_simplelogin_alias_disable=true.
+        """
+        return mail.unsubscribe(
+            message_id=message_id,
+            folder=folder,
+            allow_simplelogin_alias_disable=allow_simplelogin_alias_disable,
+        )
 
     @mcp.tool()
     def archive_message(message_id: str, folder: str = "INBOX") -> dict:
@@ -1170,6 +1194,7 @@ def _new_fastmcp(
             issuer_url=AnyHttpUrl(settings.oauth_issuer_url),
             resource_server_url=AnyHttpUrl(settings.oauth_resource_server_url),
             required_scopes=[settings.oauth_base_scope],
+            validate_token_resource=False,
         )
     server = _connector_server_class(FastMCP)(name, **kwargs)
     server._connector_bearer_token = settings.bearer_token

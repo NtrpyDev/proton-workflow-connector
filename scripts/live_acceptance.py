@@ -53,6 +53,9 @@ SUITE_TOOLS = {
         "list_labels",
         "search_mail",
         "search_all_mail",
+        "search_uids",
+        "list_sent_recipients",
+        "wait_for_mail",
         "read_mail",
         "read_thread",
         "get_headers",
@@ -101,6 +104,7 @@ SUITE_TOOLS = {
         "empty_spam",
         "unsubscribe",
         "poll_mailbox",
+        "ack_mailbox",
     },
     "simplelogin": {
         "simplelogin_user_info",
@@ -595,6 +599,12 @@ class Harness:
         results = await self.call("search_all_mail", {"query": self.marker, "limit": 50})
         if not results.get("messages"):
             raise CheckFailure("search_all_mail found no marker messages")
+        uid_search = await self.call("search_uids", {"folder": "INBOX", "limit": 5})
+        if "uids" not in uid_search:
+            raise CheckFailure("search_uids response missing uids list")
+        sent_recipients = await self.call("list_sent_recipients", {"limit": 5})
+        if "cursor_uid" not in sent_recipients:
+            raise CheckFailure("list_sent_recipients response missing cursor_uid")
         uid = await self._live_inbox_uid()
         thread = await self.call("read_thread", {"message_id": uid, "folder": "INBOX", "limit": 20})
         if not thread.get("messages"):
@@ -607,6 +617,23 @@ class Harness:
             raise CheckFailure("first poll for a fresh cursor should baseline and return no messages")
         if "cursor_uid" not in baseline:
             raise CheckFailure("poll_mailbox response carries no cursor_uid")
+        peek_cursor = f"{self.marker}-peek"
+        peek = await self.call("poll_mailbox", {"folder": "INBOX", "cursor_name": peek_cursor, "advance": False})
+        acked = await self.call(
+            "ack_mailbox",
+            {
+                "cursor_name": peek_cursor,
+                "cursor_uid": peek["cursor_uid"],
+                "uid_validity": peek["uid_validity"],
+                "expected_cursor_uid": peek["previous_cursor_uid"],
+                "expected_uid_validity": peek["previous_uid_validity"],
+            },
+        )
+        if not acked.get("acknowledged"):
+            raise CheckFailure("ack_mailbox did not acknowledge poll checkpoint")
+        waited = await self.call("wait_for_mail", {"folder": "INBOX", "timeout": 1})
+        if "idle_supported" not in waited:
+            raise CheckFailure("wait_for_mail response missing idle_supported")
 
     async def _unsubscribe(self) -> None:
         uid = await self._live_inbox_uid()
@@ -901,7 +928,7 @@ class Harness:
         if subject not in file_sink.read_text():
             raise CheckFailure("rule matching the marker subject did not emit an event")
         rows = await self.search("INBOX", query=subject)
-        if rows and rows[0].get("unread") is True:
+        if not rows or "\\Seen" not in (rows[0].get("flags") or []):
             raise CheckFailure("mark_read rule action did not act on the message")
         bad = self._watch_dir / "bad-rules.json"
         bad.write_text(
@@ -1004,19 +1031,24 @@ class Harness:
 
     async def _safety_read_only(self, port: int = 8790) -> None:
         async def checks(session: ClientSession) -> None:
+            listing = await session.list_tools()
+            listed_names = {tool.name for tool in listing.tools}
+            if "send_mail" in listed_names or "create_folder" in listed_names:
+                raise CheckFailure("read-only mode exposed write tools in list_tools")
             ok = await self._session_call(session, "list_folders")
             if ok.isError:
                 raise CheckFailure("read-only mode blocked a read")
             write = await self._session_call(session, "create_folder", {"name": f"Folders/{self.marker}-ro"})
             if not write.isError:
                 raise CheckFailure("read-only mode allowed a write")
+            # Policy-blocked tools are hidden and refused outright over MCP, even with dry_run=true.
             preview = await self._session_call(
                 session,
                 "send_mail",
                 {"to": self.args.recipient or "x@example.com", "subject": "x", "text": "x", "dry_run": True},
             )
-            if preview.isError:
-                raise CheckFailure("read-only mode blocked a dry_run preview")
+            if not preview.isError:
+                raise CheckFailure("read-only mode allowed calling hidden tool send_mail with dry_run=true")
 
         await self._with_server({"PROTON_MCP_READ_ONLY": "true"}, checks, port=port)
 

@@ -18,13 +18,13 @@ The connector uses Bridge-generated IMAP/SMTP credentials. It does not accept Pr
 
 Use one local server for the mail work agents usually have to piece together:
 
-- Search, read, send, reply, forward, draft, label, archive, and download attachments through 53 Proton Mail tools.
+- Search, read, send, reply, forward, draft, label, archive, and download attachments through 57 Proton Mail tools.
 - Require confirmation for destructive tools, preview sends and destructive operations with `dry_run`, sanitize outbound HTML by default, bound bulk operations, and allow only configured sender addresses.
 - React to new mail or SimpleLogin aliases through MCP polling or a background watcher that can call a webhook, append JSONL, or run a command.
-- Add 13 SimpleLogin tools when you want alias, contact, and mailbox management.
+- Add 14 SimpleLogin tools when you want alias, contact, and mailbox management.
 - Connect over stdio, localhost Streamable HTTP, or OAuth-protected hosted HTTP.
 
-The server exposes 68 tools in total. See the [complete tool reference](docs/TOOLS.md).
+The server exposes 72 tools in total. See the [complete tool reference](docs/TOOLS.md).
 
 ## How it works
 
@@ -195,7 +195,7 @@ Read [SECURITY.md](SECURITY.md) before using real mail and [Hosted HTTP setup](d
 | Guide | Use it for |
 | --- | --- |
 | [Setup](docs/SETUP.md) | Bridge configuration, private environment files, folder names, and network modes |
-| [Tool reference](docs/TOOLS.md) | All 68 MCP tools, arguments, safety limits, and boundaries |
+| [Tool reference](docs/TOOLS.md) | All 72 MCP tools, arguments, safety limits, and boundaries |
 | [Client setup](docs/CLIENTS.md) | Generic MCP clients, local agents, Codex, Claude Code, plugins, and Streamable HTTP |
 | [Triggers and webhooks](docs/WATCH.md) | Watcher rules, payloads, delivery behavior, and signature verification |
 | [Hosted HTTP](docs/HOSTING.md) | OAuth/OIDC, HTTPS, Host/Origin validation, scopes, audit logs, and systemd |

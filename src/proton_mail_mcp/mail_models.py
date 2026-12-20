@@ -38,6 +38,7 @@ class MessageSummary:
     date: str | None
     message_id: str | None
     flags: list[str] = field(default_factory=list)
+    size_bytes: int | None = None
     content_trust: str = "untrusted"
 
 
